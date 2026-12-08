@@ -1,0 +1,9 @@
+{
+  "name": "model-guard",
+  "displayName": "DR NO (model-guard)",
+  "description": "PreToolUse guard: master sessions read, plan, delegate and do small jobs; every subagent launch sets model and effort. Fails open: a missing script, a missing Python or a crash allows the call.",
+  "author": {
+    "name": "Coinstash"
+  },
+  "repository": "https://github.com/coinstash-ai/dr-no"
+}
