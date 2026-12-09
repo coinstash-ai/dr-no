@@ -90,7 +90,19 @@ MASTER_TOOLS = {
     "LSP", "PushNotification",
 }
 # MCP servers whose every tool is orchestration (always allowed for the master).
-MASTER_MCP_SERVERS = {"conductor"}
+# The ccd_* entries are the Claude desktop app's own servers whose tools only
+# draw its interface: ccd_turn (the task list and the end-of-turn summary),
+# ccd_view (panes), ccd_window (split view, windows, sidebar collapse) and
+# ccd_sidebar (session groups, sections, pins). The app's other ccd_* servers
+# (ccd_session, ccd_session_mgmt, ccd_pr, ccd_host, ccd_directory,
+# ccd_connectors, ccd_settings) reach outside the app and keep the verb rule.
+# Matched on the whole server segment: ccd_turn_x or xccd_turn is not allowed.
+MASTER_MCP_SERVERS = {"conductor", "ccd_turn", "ccd_view", "ccd_window", "ccd_sidebar"}
+# Single MCP tools allowed for the master by their full name. ccd_session_mgmt
+# send_message is the app's message to another of the user's sessions (like
+# conductor's SendSessionMessage); the rest of that server can export files,
+# delete sessions or change a session's model or permission mode.
+MASTER_MCP_TOOLS = {"mcp__ccd_session_mgmt__send_message"}
 # MCP tools: the first read or write verb in the tool's own name decides.
 READ_VERBS = {
     "get", "list", "search", "read", "fetch", "query", "view", "show", "find",
@@ -2573,7 +2585,7 @@ def mcp_is_read_only(tool: str) -> bool:
     parts = tool.split("__")
     if len(parts) < 3:
         return False
-    if parts[1] in MASTER_MCP_SERVERS:
+    if parts[1] in MASTER_MCP_SERVERS or tool in MASTER_MCP_TOOLS:
         return True
     words = tool_words("__".join(parts[2:]))
     if any(a in ("or", "and") and b in WRITE_VERBS for a, b in zip(words, words[1:])):
