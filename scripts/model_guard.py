@@ -10,6 +10,9 @@ Main session (no agent_id in hook input):
     argument checks. Monitor commands (watching is a core master job) are
     denied only when a lenient scan finds a command that clearly changes
     things.
+  - PowerShell commands must be one read in plain literal words (a listed
+    cmdlet with listed parameters, a git, gh or kubectl read, or
+    `TOOL --version`); PowerShell has no local-change class.
   - everything else (write-style MCP tools, other commands) is delegated to a
     subagent with the right model and effort.
 Every non-fork subagent launch must name both `model` and `effort`.
@@ -154,10 +157,14 @@ SAFE_SUB = {
 }
 # Options allowed before the subcommand. Anything else there is denied, so an
 # unknown value-taking flag cannot swallow the real subcommand.
-GLOBAL_VALUE = {"git": {"-C", "--git-dir", "--work-tree", "--namespace"},
+# No --git-dir, --work-tree or --bare (which makes the working directory the
+# repository): a repository the master wrote (DIR/config, DIR/HEAD, ...) runs
+# programs from its config (remote.NAME.uploadpack, core.fsmonitor,
+# diff.external, textconv) during a read.
+GLOBAL_VALUE = {"git": {"-C", "--namespace"},
                 "kubectl": {"-n", "--namespace", "--context", "--kubeconfig"},
                 "gh": {"-R", "--repo"}}
-GLOBAL_BOOL = {"git": {"--no-pager", "-P", "-p", "--paginate", "--bare",
+GLOBAL_BOOL = {"git": {"--no-pager", "-P", "-p", "--paginate",
                        "--no-replace-objects", "--literal-pathspecs",
                        "--glob-pathspecs", "--noglob-pathspecs",
                        "--icase-pathspecs", "--no-optional-locks", "--no-advice"},
@@ -2570,6 +2577,247 @@ def monitor_denied(command, tool="Monitor") -> bool:
         return True
 
 
+# PowerShell tool (on by default on Windows; opt-in on macOS and Linux). Its
+# own tokenizer, never the Bash one: quoting, escapes, variables and operators
+# differ. A master may run ONE read command per call, written in plain literal
+# words that this tokenizer fully understands; anything else is delegated.
+# No local changes: what a native program receives from PowerShell depends on
+# the edition (5.1 or 7) and its argument-passing mode, so the Bash
+# local-change rules, which read the exact argv, are not reused here.
+PS_NOTE = (
+    " In PowerShell the master runs one plain read per call (git, gh and "
+    "kubectl reads, `TOOL --version`, Get-ChildItem, Get-Content, "
+    "Select-String, ...) in literal words: no variables, pipes, `;`, "
+    "redirection, scripts or local changes (use Bash for those where Git Bash "
+    "is installed, or delegate)."
+)
+PS_RULE = DELEGATE_RULE + PS_NOTE
+PS_WINDOWS = os.name == "nt" or sys.platform.startswith(("win", "cygwin", "msys"))
+# The whole command: printable ASCII, spaces and tabs. No newline, no control
+# character, nothing outside ASCII (PowerShell reads the dash and quote
+# look-alikes U+2013-2015 and U+2018-201E as dashes and quotes).
+_PS_TEXT = re.compile(r"[\x20-\x7e\t]*")
+# An unquoted word: none of $ ` ' " ; | & < > ( ) { } @ , # [ ] ! and no space.
+_PS_BARE = re.compile(r"[A-Za-z0-9_./\\:=+%^~*?-]+")
+# Inside quotes ('...' or "..."): no quote, $ or backtick, so nothing expands.
+# Arguments for a native program also keep out cmd.exe's metacharacters, in
+# case the program is a .cmd shim that cmd.exe parses again.
+_PS_QUOTED_BAD = set("'\"$`\t")
+_PS_NATIVE_QUOTED_BAD = _PS_QUOTED_BAD | set("&|<>()^%!?")
+# An unquoted word that starts with `-`: letters, digits and inner dashes only.
+# PowerShell splits `-foo.bar` into `-foo` and `.bar` (and `-a=b.c` too) when
+# it passes them to a native program, so `.`, `=`, `:` and `/` are refused.
+_PS_OPTION = re.compile(r"--?[A-Za-z][A-Za-z0-9-]*|-[1-9][0-9]{0,17}")
+# PowerShell reads an unquoted word that starts like a number as a number
+# (0x10, 1kb, 1e3, 12d, 0b11, .5, 007), which an edition may pass on as
+# another text: only plain decimals and hex words that cannot be numbers.
+_PS_NUMBER_START = re.compile(r"[+-]?\.?[0-9]")
+_PS_PLAIN_NUMBER = re.compile(r"0|[1-9][0-9]{0,17}")
+_PS_HEX_WORD = re.compile(r"(?=.*[acfACF])[0-9a-fA-F]{4,64}")
+# Two slashes in a row (either kind), or the NT prefix \??\: UNC and device
+# paths (\\server\share, //server/share, \\?\..., \\.\pipe\...,
+# \??\UNC\server\share) reach the network or a device. Only a URL scheme may
+# precede `//` in a native program's argument.
+_PS_UNC = re.compile(r"[/\\]{2}|[/\\]\?\?[/\\]")
+# Windows reserved device names (CON, NUL, COM1, ...), as the last part of a
+# path, with or without an extension, any case: reading one waits on a device
+# or a serial port. The part is what follows the last / \ : or =, cut at its
+# first `.`, with trailing spaces removed (Windows ignores them).
+_PS_DEVICE = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)", re.I)
+
+
+def ps_device(v: str) -> bool:
+    """True if the last part of the word names a Windows device."""
+    last = re.split(r"[/\\:=]", v)[-1]
+    return bool(_PS_DEVICE.fullmatch(last.split(".", 1)[0].rstrip(" ")))
+_PS_URL = re.compile(r"(https?|ssh|git)://")
+
+# Cmdlets the master may run: {parameter: kind} and the positional parameters
+# in position order ("rest": every positional word is text). Kinds: "path" (a
+# file-system path, wildcards allowed), "text", "int", "switch", or a set of
+# values. Parameter names are matched whole, case-insensitively: abbreviations,
+# aliases not listed, common parameters (-OutVariable, ...) and the
+# `-Name:value` form are refused.
+_PS_ENCODINGS = {"utf8", "utf8bom", "utf8nobom", "ascii", "unicode", "bigendianunicode",
+                 "utf32", "oem", "default", "ansi"}
+_PS_P = {"path": "path", "literalpath": "path"}
+_PS_PI = dict(_PS_P, filter="path", include="path", exclude="path")
+PS_CMDLETS = {
+    "get-childitem": (dict(_PS_PI, recurse="switch", depth="int", force="switch",
+                           name="switch", file="switch", directory="switch",
+                           hidden="switch", readonly="switch", system="switch"),
+                      ["path", "filter"]),
+    "get-content": (dict(_PS_P, totalcount="int", head="int", first="int", tail="int",
+                         last="int", raw="switch", encoding=_PS_ENCODINGS), ["path"]),
+    "get-item": (dict(_PS_PI, force="switch"), ["path"]),
+    "test-path": (dict(_PS_PI, pathtype={"leaf", "container", "any"}, isvalid="switch"),
+                  ["path"]),
+    "select-string": (dict(_PS_P, pattern="text", include="path", exclude="path",
+                           simplematch="switch", casesensitive="switch",
+                           notmatch="switch", list="switch", quiet="switch",
+                           allmatches="switch", context="int", encoding=_PS_ENCODINGS),
+                      ["pattern", "path"]),
+    "resolve-path": (dict(_PS_P, relative="switch"), ["path"]),
+    "split-path": (dict(_PS_P, leaf="switch", parent="switch", qualifier="switch",
+                        noqualifier="switch", isabsolute="switch"), ["path"]),
+    "get-filehash": (dict(_PS_P, algorithm={"sha1", "sha256", "sha384", "sha512", "md5"}),
+                     ["path"]),
+    "get-location": ({}, []),
+    "write-output": ({"noenumerate": "switch"}, "rest"),
+    "start-sleep": ({"seconds": "int", "milliseconds": "int"}, ["seconds"]),
+    "get-date": ({"format": "text"}, []),
+}
+# Aliases, by our own table (never guessed). The second set exists only in
+# Windows PowerShell and PowerShell on Windows; elsewhere those names run
+# programs (/bin/ls, /bin/cat), which are refused.
+PS_ALIASES = {"gci": "get-childitem", "dir": "get-childitem", "gc": "get-content",
+              "type": "get-content", "gi": "get-item", "gl": "get-location",
+              "pwd": "get-location", "sls": "select-string", "rvpa": "resolve-path",
+              "echo": "write-output"}
+PS_ALIASES_WINDOWS = dict(PS_ALIASES, ls="get-childitem", cat="get-content",
+                          write="write-output", sleep="start-sleep")
+# Native programs, by bare name only (not git.exe, git.cmd or a path): reads
+# with the Bash classifier's own argument checks, and `TOOL --version`.
+PS_NATIVE_READS = {"git", "gh", "kubectl"}
+# The Bash list, nothing more (no `py`: the Windows Python install manager may
+# install a runtime on any launch).
+PS_VERSION_ARGS = VERSION_ARGS
+
+
+def ps_words(command: str) -> list:
+    """[(text, quoted)] for a command of plain words: unquoted words of safe
+    characters, and whole '...' or "..." strings. Raises _Unsafe otherwise."""
+    if not _PS_TEXT.fullmatch(command):
+        raise _Unsafe("not plain ASCII on one line")
+    words, i, n = [], 0, len(command)
+    while i < n:
+        c = command[i]
+        if c in " \t":
+            i += 1
+        elif c in "'\"":
+            j = command.find(c, i + 1)
+            if j < 0 or (j + 1 < n and command[j + 1] not in " \t"):
+                raise _Unsafe("unclosed quote, or a quote joined to other text")
+            words.append((command[i + 1:j], True))
+            i = j + 1
+        else:
+            j = i
+            while j < n and command[j] not in " \t":
+                j += 1
+            if not _PS_BARE.fullmatch(command[i:j]):
+                raise _Unsafe("an unquoted character PowerShell treats specially")
+            words.append((command[i:j], False))
+            i = j
+    return words
+
+
+def ps_word_ok(v: str, quoted: bool, native: bool) -> bool:
+    """A word PowerShell passes on as exactly this text."""
+    if quoted:
+        bad = _PS_NATIVE_QUOTED_BAD if native else _PS_QUOTED_BAD
+        return bool(v) and v[-1] != "\\" and not (set(v) & bad)  # '' vanishes in 5.1; \" escapes
+    if v[0] in "+:=":
+        return False
+    if v[0] == "-":
+        return bool(_PS_OPTION.fullmatch(v))  # also refuses `--` and `--%`
+    if _PS_NUMBER_START.match(v) and not (_PS_PLAIN_NUMBER.fullmatch(v) or _PS_HEX_WORD.fullmatch(v)):
+        return False
+    # PowerShell 7 expands ~ and wildcards in a native program's arguments (not
+    # on Windows); cmd.exe would expand %VAR% and ^ if the program is a .cmd shim.
+    return not (native and (v[0] == "~" or set(v) & set("*?%^")))
+
+
+def ps_path_ok(v: str) -> bool:
+    """A file-system path: no UNC or device path, no reserved device name, and
+    no `:` except a drive letter (Env:, HKLM:, Function:, Variable:, Cert:,
+    FileSystem::, a stream)."""
+    c = v.find(":")
+    return not _PS_UNC.search(v) and not ps_device(v) \
+        and (c < 0 or (c == 1 and v[0].isalpha() and ":" not in v[2:]))
+
+
+def ps_value_ok(kind, v: str) -> bool:
+    if kind == "path":
+        return ps_path_ok(v)
+    if kind == "int":
+        return bool(re.fullmatch(r"[0-9]{1,9}", v))
+    if isinstance(kind, set):
+        return v.lower() in kind
+    return True  # text
+
+
+def ps_cmdlet_ok(name: str, args: list) -> bool:
+    params, positional = PS_CMDLETS[name]
+    seen, pos, i = set(), [], 0
+    while i < len(args):
+        v, q = args[i]
+        i += 1
+        if not ps_word_ok(v, q, False):
+            return False
+        if q or v[0] != "-":
+            pos.append(v)
+            continue
+        p = v[1:].lower()
+        if p not in params or p in seen:
+            return False  # unknown, abbreviated, aliased or repeated parameter
+        seen.add(p)
+        if params[p] == "switch":
+            continue
+        if i == len(args):
+            return False
+        val, vq = args[i]
+        i += 1
+        if not ps_word_ok(val, vq, False) or (not vq and val[0] == "-") \
+                or not ps_value_ok(params[p], val):
+            return False
+    if positional == "rest":
+        return True
+    free = [p for p in positional if p not in seen]
+    # Every positional value is also held to the path rule: a wrong guess about
+    # which parameter it binds to can then never let a UNC or provider path in.
+    return len(pos) <= len(free) and all(
+        ps_path_ok(v) and ps_value_ok(params[p], v) for v, p in zip(pos, free))
+
+
+def ps_native_ok(name: str, args: list) -> bool:
+    if not all(ps_word_ok(v, q, True) for v, q in args):
+        return False
+    words = [v for v, _ in args]
+    if any(_PS_UNC.search(_PS_URL.sub("", w)) or ps_device(w) for w in words):
+        return False  # a UNC or device path (\\server, file://server, \??\x, NUL)
+    if len(words) == 1 and words[0] in PS_VERSION_ARGS.get(name, ()):
+        return True
+    return name in PS_NATIVE_READS and sub_is_safe(name, words)
+
+
+def ps_class(command: str, windows: bool = PS_WINDOWS) -> bool:
+    """True if the PowerShell command is one read the master may run itself:
+    a listed cmdlet (or alias) with listed parameters, or a read of git, gh or
+    kubectl, or `TOOL --version`. Raises _Unsafe for text it cannot read."""
+    words = ps_words(command)
+    if not words or words[0][1]:
+        return False  # empty, or a quoted command name (an expression, not a command)
+    if words[0][0] in PS_NATIVE_READS or words[0][0] in PS_VERSION_ARGS:
+        return ps_native_ok(words[0][0], words[1:])  # exact lower case, as in Bash
+    name = words[0][0].lower()
+    name = (PS_ALIASES_WINDOWS if windows else PS_ALIASES).get(name, name)
+    if name in PS_CMDLETS:
+        return ps_cmdlet_ok(name, words[1:])
+    return False  # GIT, Git, Python: refused (Bash would not find them on Linux)
+
+
+def powershell_read(command, tool="PowerShell") -> bool:
+    if not isinstance(command, str):
+        return False
+    try:
+        return ps_class(command)
+    except _Unsafe:
+        return False  # fail closed: the master delegates
+    except Exception as exc:  # a classifier bug: log it, still fail closed
+        log_error(exc, tool)
+        return False
+
+
 def tool_words(name: str) -> list:
     """'notion-update-view' -> [notion, update, view]; 'getDiagnostics' -> [get, diagnostics]."""
     out = []
@@ -2650,7 +2898,7 @@ def decide(event: dict):
         return None  # inside a subagent: the worker may act
 
     command = tool_input.get("command")
-    if tool in ("Bash", "Monitor") and isinstance(command, str) \
+    if tool in ("Bash", "Monitor", "PowerShell") and isinstance(command, str) \
             and len(command) > MAX_COMMAND_CHARS:
         return DELEGATE_RULE  # too long to check inside the hook timeout
     if tool == "Monitor":
@@ -2669,6 +2917,8 @@ def decide(event: dict):
         if shell_class(command, tool, event.get("cwd")):
             return None
         return DELEGATE_RULE
+    if tool == "PowerShell":  # one plain read; no local changes (see ps_class)
+        return None if powershell_read(command, tool) else PS_RULE
     if tool.startswith("mcp__") and mcp_is_read_only(tool):
         return None
     return DELEGATE_RULE
