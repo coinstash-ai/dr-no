@@ -16,14 +16,19 @@ Main session (no agent_id in hook input):
     cmdlet with listed parameters, a git, gh or kubectl read, or
     `TOOL --version`); PowerShell has no local-change class.
   - everything else (write-style MCP tools, other commands) is delegated to a
-    subagent with the right model and effort.
+    subagent with the right model and effort;
+  - a skill's load-time shell commands arrive on PreSkillShellCommand and get
+    the rules of the tool that would run them (Bash or PowerShell).
 Every non-fork subagent launch must name both `model` and `effort`.
 Inside subagents everything is allowed (subject to the launch rule above).
 
 Failure policy: failures allow the call. Unreadable or malformed input, and any
 unexpected exception, allow the call with exit status 0 and no output; the
 exception type and tool name (never the tool input) are appended to
-~/.claude/logs/model-guard-errors.log, best effort. The shell classifier and
+~/.claude/logs/model-guard-errors.log, best effort. Each refusal adds one
+line (time, session kind, tool, rule class, first command word; never the
+input) to logs/model-guard-refusals.log in the Claude config folder, after the
+refusal is sent. The shell classifier and
 the Monitor scanner are the places that fail closed: a command the classifier
 cannot parse is "not read-only", and a scanner crash denies the Monitor call,
 so the master delegates it.
@@ -38,6 +43,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import sys
 import time
 
@@ -62,9 +68,25 @@ MODEL_GUIDE = (
 LAUNCH_RULE = (
     "[model-guard] Subagent launch blocked: every Agent call (forks excepted) "
     "must set both `model` and `effort`. " + MODEL_GUIDE + " Retry the same call "
-    "with both set and say which model and effort you chose. " + POLICY_NOTE
+    "with both set. " + POLICY_NOTE
 )
 
+# A skill's load-time line refused in the master (review F5 of PR #25): shown
+# inside the loaded skill as `[not run: blocked by hook: ...]`, so it is short.
+SKILL_RULE = (
+    "[model-guard] This skill's load-time command was not run in the main session "
+    "(only plain reads run there). Invoke the skill from a subagent if it needs "
+    "this command."
+)
+
+# Tag pushes and pull request approvals (decision 3, 10 Dec 2026).
+RELEASE_RULE = (
+    "[model-guard] Blocked in the master session: releases and approvals are "
+    "delegated. A tag push (`git push --tags`, `--follow-tags`, `--mirror`, "
+    "`refs/tags/...`, `tag NAME`) can start a release pipeline, and `gh pr review "
+    "--approve` approves under your name; neither is a small job. Launch a subagent "
+    "(Agent tool, with `model` and `effort`) and continue from its report. " + POLICY_NOTE
+)
 DELEGATE_RULE = (
     "[model-guard] Blocked in the master session. The master does small jobs "
     "itself (file edits within the budget, reads, listed git, gh, file and test "
@@ -111,6 +133,12 @@ CONFIG_RULE = (
 
 ERROR_LOG = "~/.claude/logs/model-guard-errors.log"
 ERROR_LOG_MAX = 1 << 20  # stop appending once the log reaches 1 MiB
+# Refusal log (decision 7, 10 Dec 2026): one line per refused call, written
+# after the refusal is sent, under the user's Claude config folder.
+REFUSAL_LOG = "logs/model-guard-refusals.log"
+REFUSAL_LOG_MAX = 1 << 20  # at 1 MiB the log moves to .1 (one rotation) and starts again
+_LOG_WORD = re.compile(r"[A-Za-z0-9_.+-]{1,40}")
+_LOG_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=", re.S)
 
 # Built-in tools the master may use directly. Monitor is handled separately:
 # its shell `command` goes through the same classifier as Bash.
@@ -132,7 +160,9 @@ MASTER_TOOLS = {
 # (ccd_session, ccd_session_mgmt, ccd_pr, ccd_host, ccd_directory,
 # ccd_connectors, ccd_settings) reach outside the app and keep the verb rule.
 # Matched on the whole server segment: ccd_turn_x or xccd_turn is not allowed.
-MASTER_MCP_SERVERS = {"conductor", "ccd_turn", "ccd_view", "ccd_window", "ccd_sidebar"}
+# tui-do (decision 9, 10 Dec 2026): the member's own task list and plans,
+# which the master keeps (start_task, update_plan, complete_task).
+MASTER_MCP_SERVERS = {"conductor", "ccd_turn", "ccd_view", "ccd_window", "ccd_sidebar", "tui-do"}
 # Single MCP tools allowed for the master by their full name. ccd_session_mgmt
 # send_message is the app's message to another of the user's sessions (like
 # conductor's SendSessionMessage); the rest of that server can export files,
@@ -335,6 +365,99 @@ def log_error(exc: BaseException, tool) -> None:
                                          type(exc).__name__, name))
     except Exception:
         pass  # best effort
+
+
+def reason_class(reason: str, tool, command) -> str:
+    """A short name for the rule that refused the call (never its text)."""
+    if reason == LAUNCH_RULE:
+        return "launch"
+    if reason == SKILL_RULE:
+        return "skill"
+    if reason == RELEASE_RULE:
+        return "release"
+    if reason == CONFIG_RULE:
+        return "config"
+    if reason == PS_RULE:
+        return "powershell"
+    if reason == DELEGATE_RULE:
+        if isinstance(command, str) and len(command) > MAX_COMMAND_CHARS:
+            return "too-long"
+        return "monitor" if tool == "Monitor" else "delegate"
+    if reason.startswith(BUDGET_RULE.split("%")[0]):
+        return "budget"
+    if reason.startswith(HINT_RULE.split("%")[0]):
+        return "hint"
+    if " is not available in the master session" in reason:
+        return "not-available"
+    return "other"
+
+
+def first_word(command) -> str:
+    """The command's first word, as the guard's own tokenizer (split_shell)
+    reads it after complete `VAR=value` prefixes, when it is a plain unquoted
+    word of letters, digits and `_ . + -` (no `/`, `=`, quote, backslash or
+    `$`); `?` for anything else, and for any command the tokenizer refuses.
+    Never an argument: a word inside a quoted or escaped value stays inside
+    its assignment."""
+    if not isinstance(command, str):
+        return "-"
+    try:
+        segs = split_shell(join_continuations(command), [])
+    except Exception:
+        return "?"
+    if not segs or not segs[0]:
+        return "-"
+    for w in segs[0]:
+        m = _LOG_ASSIGN.match(w)
+        # an assignment only when its NAME= was typed unquoted in the command
+        if m and re.search(r"(?:^|[\s;&|(])" + re.escape(m.group(1)) + "=", command):
+            continue
+        ok = getattr(w, "plain", False) and not w.refs and not w.glob and _LOG_WORD.fullmatch(w)
+        return str(w) if ok else "?"
+    return "?"  # only assignments in the first command
+
+
+def log_refusal(event: dict, reason: str) -> None:
+    """Append one line: UTC time, session kind, hook event, tool name, rule
+    class and, for shell tools, the first command word only. At
+    REFUSAL_LOG_MAX the file moves to .1 first. Best effort: never raises."""
+    try:
+        tool = event.get("tool_name")
+        tool_input = event.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        path = os.path.join(base, REFUSAL_LOG)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            return  # a symlink, FIFO, directory or device: no log line
+        if st is not None and st.st_size >= REFUSAL_LOG_MAX:
+            os.replace(path, path + ".1")
+        line = "%s kind=%s event=%s tool=%s class=%s" % (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "subagent" if event.get("agent_id") else "main",
+            "skill" if event.get("hook_event_name") == "PreSkillShellCommand" else "tool",
+            re.sub(r"[^A-Za-z0-9_.:-]", "?", str(tool))[:120] or "?",
+            reason_class(reason, tool, command))
+        if tool in ("Bash", "Monitor", "PowerShell"):
+            line += " cmd=" + first_word(command)
+        # O_NOFOLLOW: never through a symlink; O_NONBLOCK: a FIFO put there
+        # after the check fails at once instead of waiting for a reader. Windows
+        # has neither flag (nor FIFOs at file paths); the lstat check above and
+        # the fstat check below cover it.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) \
+            | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.write(fd, (line + "\n").encode("ascii", "replace"))
+        finally:
+            os.close(fd)
+    except BaseException:
+        pass  # a log failure never changes the decision
 
 
 def short_cluster(w: str):
@@ -583,6 +706,104 @@ def simple_cmd_safe(cmd: str, args: list) -> bool:
     return True
 
 
+# curl as a read (decision 2, 10 Dec 2026): a GET or HEAD of a literal http(s)
+# URL that writes no file and reads no file. An allowlist: any option not named
+# here exactly (an abbreviation, `--opt=value`, `--no-...`, `--`) is refused.
+# curl reads ~/.curlrc first; the master may not write a .curlrc (config_file).
+CURL_BOOL_SHORT = set("sSLfiIvN46#qGg")
+CURL_BOOL_LONG = {
+    "--silent", "--show-error", "--location", "--fail", "--fail-with-body", "--fail-early",
+    "--include", "--show-headers", "--head", "--verbose", "--no-buffer", "--ipv4", "--ipv6",
+    "--progress-bar", "--no-progress-meter", "--disable", "--get", "--globoff",
+    "--compressed", "--http1.0", "--http1.1", "--http2", "--http2-prior-knowledge",
+    "--retry-connrefused", "--retry-all-errors", "--no-keepalive", "--tcp-nodelay",
+    "--path-as-is",
+}
+_CURL_NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?[kKmMgG]?")
+_CURL_TEXT = re.compile(r"[^@$`\\\x00-\x1f\x7f][^$`\x00-\x1f\x7f]*")  # no @file, no $, no control chars
+# Header names and URL query keys that carry a credential: never in argv.
+_CURL_SECRET = re.compile(r"auth|cookie|token|key|secret|session|passw|credential|signature|jwt|bearer",
+                          re.I)
+_CURL_URL = re.compile(r"https?://[^\s{}\[\]\\$`@/?#]+(/[^\s{}\[\]\\$`]*)?")
+
+
+def curl_url_ok(u: str) -> bool:
+    """A literal http or https URL: no user:password@, no globbing ({}, []), no
+    query key that names a credential (?token=, ?api_key=)."""
+    if not _CURL_URL.fullmatch(u):
+        return False
+    query = u.split("#", 1)[0].partition("?")[2]
+    return not any(_CURL_SECRET.search(kv.split("=", 1)[0]) for kv in query.split("&") if kv)
+
+
+def curl_header_ok(h: str) -> bool:
+    """`Name: value` or `Name;` with a plain name that does not name a
+    credential, and a value with no $ and no Bearer/Basic/Token scheme."""
+    m = re.fullmatch(r"([A-Za-z0-9-]+)\s*([:;])(.*)", h, re.S)
+    return bool(m) and _CURL_TEXT.fullmatch(h) is not None and not _CURL_SECRET.search(m.group(1)) \
+        and not re.match(r"\s*(bearer|basic|token|digest|negotiate)\b", m.group(3), re.I)
+
+
+CURL_READ_VALUE = {  # option -> check of its value
+    "-m": _CURL_NUMBER.fullmatch, "--max-time": _CURL_NUMBER.fullmatch,
+    "--connect-timeout": _CURL_NUMBER.fullmatch, "--retry": _CURL_NUMBER.fullmatch,
+    "--retry-delay": _CURL_NUMBER.fullmatch, "--retry-max-time": _CURL_NUMBER.fullmatch,
+    "--max-redirs": _CURL_NUMBER.fullmatch, "--max-filesize": _CURL_NUMBER.fullmatch,
+    "--limit-rate": _CURL_NUMBER.fullmatch, "-Y": _CURL_NUMBER.fullmatch,
+    "--speed-limit": _CURL_NUMBER.fullmatch, "-y": _CURL_NUMBER.fullmatch,
+    "--speed-time": _CURL_NUMBER.fullmatch,
+    "-w": lambda v: bool(_CURL_TEXT.fullmatch(v)) and "%output" not in v.lower(),
+    "--write-out": lambda v: bool(_CURL_TEXT.fullmatch(v)) and "%output" not in v.lower(),
+    "-H": curl_header_ok, "--header": curl_header_ok,
+    "-A": _CURL_TEXT.fullmatch, "--user-agent": _CURL_TEXT.fullmatch,
+    "-e": curl_url_ok, "--referer": curl_url_ok,
+    "-r": re.compile(r"[0-9,-]+").fullmatch, "--range": re.compile(r"[0-9,-]+").fullmatch,
+    "-o": lambda v: v == "/dev/null", "--output": lambda v: v == "/dev/null",
+    "-D": lambda v: v in ("/dev/null", "-"), "--dump-header": lambda v: v in ("/dev/null", "-"),
+    "-X": lambda v: v in ("GET", "HEAD"), "--request": lambda v: v in ("GET", "HEAD"),
+    "--url": curl_url_ok,
+}
+
+
+def curl_read(args: list) -> bool:
+    """curl that only reads: every option on the lists above (short options may be
+    clustered, `-sSLo /dev/null`, `-m10`), and at least one URL, every positional
+    word a URL that curl_url_ok accepts; or `curl --version`."""
+    if args in (["--version"], ["-V"]):
+        return True
+    urls, i = 0, 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w[:2] == "--":
+            if w in CURL_BOOL_LONG:
+                continue
+            if w not in CURL_READ_VALUE or i == len(args) or not CURL_READ_VALUE[w](args[i]):
+                return False  # unknown, abbreviated, `--opt=value`, `--no-x`, `--`
+            urls += w == "--url"
+            i += 1
+        elif w[:1] == "-" and len(w) > 1:
+            for k, ch in enumerate(w[1:]):
+                if ch in CURL_BOOL_SHORT:
+                    continue
+                o = "-" + ch
+                if o not in CURL_READ_VALUE:
+                    return False  # -k, -d, -F, -T, -O, -K, -x, -u, -b, -c, -E, -n, ...
+                v = w[k + 2:]
+                if not v:
+                    if i == len(args):
+                        return False
+                    v, i = args[i], i + 1
+                if not CURL_READ_VALUE[o](v):
+                    return False
+                break
+        elif curl_url_ok(w):
+            urls += 1
+        else:
+            return False  # not a URL: file:, ftp:, a bare host, `-`, a glob
+    return urls > 0
+
+
 def arith_args_safe(cmd: str, args: list) -> bool:
     """zsh arithmetic in printf, test and [ can run $( ) inside a subscript."""
     if any(_ARITH_INJECT.search(w) for w in args):
@@ -641,6 +862,8 @@ def segment_is_safe(words: list) -> bool:
                 and not any(w.startswith("-") for w in args[2:]))
     if cmd in SAFE_SUB:
         return sub_is_safe(cmd, args)
+    if cmd == "curl":
+        return curl_read(args)
     return False
 
 
@@ -655,7 +878,7 @@ GIT_CHANGE = {  # each also takes -q --quiet -v --verbose
     "fetch": "--all -p --prune --tags --no-tags --dry-run|--depth",
     "pull": "--ff-only --ff --no-ff --no-rebase -p --prune --tags --no-tags|--depth",
     "merge": "--ff-only --stat -n --no-stat|",
-    "push": "-u --set-upstream --tags --follow-tags -n --dry-run|",
+    "push": "-u --set-upstream -n --dry-run|",  # no --tags/--follow-tags: tag pushes are releases
     "restore": "-W --worktree -S --staged|-s --source",
     "mv": "-n --dry-run -k -f --force|",
     "tag": "-a --annotate|-m --message",
@@ -670,7 +893,7 @@ GH_CHANGE = {
                  " -l --label -r --reviewer" + _GH_BODY,
     "pr edit": "|-B --base --add-reviewer --remove-reviewer" + _GH_EDIT,
     "pr ready": "--undo|", "pr comment": "--edit-last|" + _GH_BODY,
-    "pr review": "-a --approve -c --comment -r --request-changes|" + _GH_BODY,
+    "pr review": "-c --comment -r --request-changes|" + _GH_BODY,  # no -a/--approve: delegated
     "pr merge": "-s --squash -m --merge -r --rebase -d --delete-branch --auto --disable-auto|"
                 "-t --subject --match-head-commit" + _GH_BODY,
     "pr checkout": "--detach|-b --branch", "pr close": "-d --delete-branch|-c --comment",
@@ -699,6 +922,22 @@ _BAD_PATH = re.compile(r"^-?$|^['\"]?[~=:/]|[=:]['\"]?[/~]|[$*?[]|(^|[/=:])\.\.(
 _REF = re.compile(r"(?!(.*/)?\.)[\w./-]+|@", re.A)
 # A push destination that is main, or a ref that is not a branch or a tag.
 _MAIN = re.compile(r"((refs/)?heads/)?(main|master)|refs/(?!heads/|tags/).*", re.I)
+# A refspec side that names a tag (git resolves `tags/x` to refs/tags/x).
+_TAG_REF = re.compile(r"(refs/)?tags/.*", re.I)
+# fetch/pull from a configured remote only (review F4): no `:`, `/` or `\`,
+# so no URL, scp-style address, `ext::` command or path; no leading `.`
+# (`.` and `..` are paths).
+_REMOTE_NAME = re.compile(r"(?!\.)[A-Za-z0-9._-]+")
+
+
+# An absolute folder for `git -C DIR fetch` and `cd DIR && git fetch` (decision
+# 4, 10 Dec 2026): literal, no `..`, no `.git` component, not /dev or /proc.
+_ABS_DIR = re.compile(r"/[^\x00-\x1f$`*?\[\]~\\]*")
+
+
+def abs_dir_ok(p: str) -> bool:
+    return bool(_ABS_DIR.fullmatch(p)) and ".." not in p.split("/") and not git_dir_in(p) \
+        and not re.match(r"/(private/)?(dev|proc)(/|$)", p)
 
 
 def path_ok(p: str) -> bool:
@@ -737,6 +976,7 @@ _CONFIG_END = (
     "/.claude/settings.json/", "/.claude/settings.local.json/",  # user and project settings
     "/.mcp.json/",  # project MCP servers (the exact name: .mcp.json.example is fine)
     "/com.anthropic.claudecode.plist/",  # macOS managed preferences domain (a unique name)
+    "/.curlrc/", "/_curlrc/",  # curl reads it first (output, upload, proxy): curl_read trusts it
 )
 _CONFIG_IN = ("/.claude/plugins/", "/.claude/hooks/")  # inside one of these, at any depth
 # Absolute locations only: system git config and the managed-settings folders
@@ -945,6 +1185,7 @@ def config_concrete(cwd=None):
     files = [mod.join(h, n) for h in homes for n in (".gitconfig", ".claude.json")]
     files += [mod.join(h, ".config", "git", "config") for h in homes]
     files += [mod.join(xdg, "git", "config"), mod.join(ccd, ".claude.json")]
+    files += [mod.join(xdg, "curlrc")] + [mod.join(h, ".config", "curlrc") for h in homes]
     files += [mod.join(d, n) for d in {ccd, mod.join(home, ".claude")} for n in caches]
     files += [os.environ[v] for v in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if os.environ.get(v)]
     git_files = [mod.join(h, ".gitconfig") for h in homes] + [mod.join(xdg, "git", "config")]
@@ -1268,11 +1509,67 @@ def current_branch(cwd, dirs: list) -> str:
     return ""
 
 
-def git_change(args: list, cwd) -> bool:
+PACKED_REFS_MAX = 4 << 20  # a larger packed-refs file is not searched: the push is refused
+
+
+def tag_in_repo(cwd, dirs: list, name: str) -> bool:
+    """`refs/tags/NAME` exists in the repository at cwd/dirs, loose or in
+    packed-refs (a worktree's tags live in its common directory). Read at
+    check time with a bounded read; True when packed-refs is too large to
+    search; False when no repository is found. Never raises."""
+    try:
+        d = os.path.join(cwd, *dirs)
+        while os.path.isabs(d):
+            g = os.path.join(d, ".git")
+            if os.path.isfile(g):
+                with open(g, encoding="utf-8", errors="replace") as f:
+                    g = os.path.join(d, f.read(4096).split("gitdir:", 1)[1].strip())
+            if os.path.isdir(g):
+                common = os.path.join(g, "commondir")
+                if os.path.isfile(common):
+                    with open(common, encoding="utf-8", errors="replace") as f:
+                        g = os.path.join(g, f.read(4096).strip())
+                if os.path.exists(os.path.join(g, "refs", "tags", *name.split("/"))):
+                    return True
+                packed = os.path.join(g, "packed-refs")
+                if not os.path.isfile(packed):
+                    return False
+                if os.path.getsize(packed) > PACKED_REFS_MAX:
+                    return True
+                want = (" refs/tags/" + name).encode()
+                with open(packed, "rb") as f:
+                    return any(line.rstrip(b"\r\n").endswith(want) for line in f.read(PACKED_REFS_MAX).splitlines())
+            d = "" if os.path.dirname(d) == d else os.path.dirname(d)
+    except Exception:
+        pass
+    return False
+
+
+def tags_made(cmds: list) -> set:
+    """The tag names a command creates with `git tag NAME` (any of its simple
+    commands); `{""}` for a `git tag` whose name cannot be read."""
+    made = set()
+    for ws in cmds:
+        ws = [w for w in ws if not SAFE_ENV.match(w)]
+        if not ws or ws[0].rsplit("/", 1)[-1] != "git":
+            continue
+        i = 1
+        while i < len(ws) and ws[i][:1] == "-":
+            i += 2 if ws[i] == "-C" else 1
+        if ws[i:i + 1] == ["tag"]:
+            r = opt_scan(ws[i + 1:], "-q --quiet -v --verbose " + GIT_CHANGE["tag"])
+            pos = r and r[0] + (r[1] or [])
+            made.add(pos[0] if pos else "")
+    return made
+
+
+def git_change(args: list, cwd, repo_cwd=None, made=frozenset()) -> bool:
+    """repo_cwd: where the repository is (cwd is None when HEAD may change
+    before a push); made: tag names `git tag` creates in the same command."""
     dirs, i = [], 0
     while i < len(args) and args[i][:1] == "-":
-        if args[i] == "-C" and i + 1 < len(args) and path_ok(args[i + 1]) \
-                and not git_dir_in(args[i + 1]):
+        if args[i] == "-C" and i + 1 < len(args) and not git_dir_in(args[i + 1]) \
+                and (path_ok(args[i + 1]) or abs_dir_ok(args[i + 1])):
             dirs.append(args[i + 1])
             i += 2
         elif args[i] in GLOBAL_BOOL["git"]:
@@ -1280,6 +1577,8 @@ def git_change(args: list, cwd) -> bool:
         else:
             return False  # -c, --git-dir, --work-tree, --exec-path, ...
     sub, rest = (args[i:i + 1] or [""])[0], args[i + 1:]
+    if sub != "fetch" and not all(map(path_ok, dirs)):
+        return False  # an absolute -C DIR outside /tmp: fetch only (decision 4)
     if sub in ("stash", "worktree") and rest:
         sub, rest = sub + " " + rest[0], rest[1:]
     r = sub in GIT_CHANGE and opt_scan(rest, "-q --quiet -v --verbose " + GIT_CHANGE[sub])
@@ -1291,9 +1590,20 @@ def git_change(args: list, cwd) -> bool:
     if sub == "tag":
         return 0 < len(pos) < 3
     if sub in ("fetch", "pull"):  # src:dst would move a local branch
+        if pos and not _REMOTE_NAME.fullmatch(pos[0]):
+            return False  # review F4: a URL, a path, `ext::...`: only a configured remote's name
         return not any(":" in p or p[0] == "+" for p in pos[1:])
+    if sub == "push" and "tag" in pos[1:]:
+        return False  # `git push origin tag v1` pushes refs/tags/v1: a release, delegated
+    if sub == "push" and not pos[1:] and made:
+        return False  # a refspec-less push next to `git tag` (push.followTags): a release
     for ref in pos[1:] or ["HEAD"] if sub == "push" else ():
         src, c, dst = ref.partition(":")
+        if _TAG_REF.fullmatch(src) or _TAG_REF.fullmatch(dst):
+            return False  # a tag push starts release pipelines: delegated
+        if pos[1:] and ("" in made or any(n in made or tag_in_repo(repo_cwd or cwd or "", dirs, n)
+                                           for n in {src, dst} - {""})):
+            return False  # NAME is a tag (made here, or in the repository): a release
         dst = dst if c else src
         if dst.upper() in ("HEAD", "@"):  # pushes the current branch; x:HEAD makes refs/heads/HEAD
             dst = "" if c else current_branch(cwd, dirs)
@@ -1303,7 +1613,7 @@ def git_change(args: list, cwd) -> bool:
     return True
 
 
-def local_change(words: list, cwd=None, moved=False) -> bool:
+def local_change(words: list, cwd=None, moved=False, made=frozenset()) -> bool:
     """One simple command that only makes a local change the master may make
     itself: listed git and gh changes, file commands on paths inside the
     working directory or /tmp, and test and build runners. No $ expansion."""
@@ -1327,7 +1637,7 @@ def local_change(words: list, cwd=None, moved=False) -> bool:
     if globs:
         return False  # the shell may expand it into other words, options too
     if cmd == "git":
-        return git_change(args, None if moved else cwd)
+        return git_change(args, None if moved else cwd, cwd, made)
     if cmd == "gh":  # and the merge-guard hook must read the repository gh uses
         k = 0
         while args[k:k + 1] in (["-R"], ["--repo"]):
@@ -1962,6 +2272,27 @@ def loop_arith_safe(words: list, binds: dict, original: list = None) -> bool:
     return True
 
 
+def cds_literal(cmds: list) -> bool:
+    """Every `cd` in the command takes one literal folder: absolute (abs_dir_ok)
+    or relative by the path rule, with no `.git` component and no expansion."""
+    for words in cmds:
+        if words and words[0] == "cd":
+            if len(words) != 2 or words[1].refs or words[1].glob or git_dir_in(words[1]) \
+                    or not (abs_dir_ok(words[1]) or path_ok(words[1])):
+                return False
+    return True
+
+
+def git_fetch(words: list) -> bool:
+    """`git [global options] fetch ...` (local_change still checks all of it)."""
+    if not words or words[0] != "git":
+        return False
+    i = 1
+    while i < len(words) and words[i][:1] == "-":
+        i += 2 if words[i] == "-C" else 1
+    return words[i:i + 1] == ["fetch"]
+
+
 def classify_shell(command: str, cwd=None) -> int:
     """The class of `command`: 1 if every command in it reads, 2 if every
     command reads or makes a listed local change, 0 otherwise. Local changes
@@ -1980,6 +2311,9 @@ def classify_shell(command: str, cwd=None) -> int:
     moved = bool({"switch", "checkout", "branch", "worktree"} & flat) or any(
         {"merge", "close"} & set(ws) and "gh" in {w.rsplit("/", 1)[-1] for w in ws} for ws in cmds)
     late = "cd" in flat or ("\\\n" in command and "merge" in flat)  # merge-guard reads it as written
+    # decision 4: `cd DIR && git fetch` when every cd names one literal folder
+    fetch_after_cd = "cd" in flat and "merge" not in flat and cds_literal(cmds)
+    made = tags_made(cmds) if "tag" in flat and "push" in flat else frozenset()  # review F3
     for k, (words, inside) in enumerate(zip(cmds, enclosing)):
         _written.update(made=made, redirected=redirected, k=k, looped=looped)  # for _fresh
         if not refs_allowed(words, binds):
@@ -1998,7 +2332,8 @@ def classify_shell(command: str, cwd=None) -> int:
             subst = [x for x in (substitute(w, c) for w in words) if x is not None]
             if not segment_is_safe(subst if names else words) \
                     or not loop_arith_safe(subst if names else words, binds, words):
-                if names or late or not local_change(words, cwd, moved):
+                if names or (late and not (fetch_after_cd and git_fetch(words))) \
+                        or not local_change(words, cwd, moved, made):
                     return 0
                 level = 2
     return 2 if writes else level
@@ -2027,6 +2362,34 @@ _HINTS = {
     "watch": ("a long-running watch",
               "use the Monitor tool for `-w`/`--watch`, `logs -f` or `tail -f`."),
 }
+
+
+def release_shape(command, cwd=None) -> bool:
+    """A refused Bash command that pushes tags or approves a pull request, for
+    RELEASE_RULE: also a push next to `git tag`, or of a NAME that is a tag in
+    the repository at cwd (review F3). Never raises."""
+    try:
+        segs = split_shell(join_continuations(command), [])
+        made = tags_made(segs)
+        for ws in segs:
+            ws = [w for w in ws if w not in KEYWORDS]
+            name = ws[0].rsplit("/", 1)[-1] if ws else ""
+            if name == "git" and "push" in ws:
+                rest = ws[ws.index("push") + 1:]
+                if made or any(w in ("--tags", "--follow-tags", "--mirror", "tag")
+                               or any(_TAG_REF.fullmatch(x) for x in w.split(":")) for w in rest):
+                    return True
+                dirs = [ws[k + 1] for k in range(ws.index("push")) if ws[k] == "-C" and k + 1 < len(ws)]
+                refs = [x for w in rest if w[:1] != "-" for x in w.lstrip("+").split(":") if x]
+                if isinstance(cwd, str) and any(tag_in_repo(cwd, dirs, x) for x in refs[1:]):
+                    return True
+            if name == "gh" and "review" in ws and "pr" in ws:
+                if any(w == "--approve" or long_hit(w, {"--approve"}) or cluster_has(w, "a", "bF")
+                       for w in ws):
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def shell_hint(command, cwd=None):
@@ -3529,6 +3892,8 @@ def decide(event: dict):
     if tool == "Bash":
         if shell_class(command, tool, event.get("cwd")):
             return None
+        if release_shape(command, event.get("cwd")):
+            return RELEASE_RULE
         hint = shell_hint(command, event.get("cwd"))
         return HINT_RULE % hint if hint else DELEGATE_RULE
     if tool in NOT_AVAILABLE:
@@ -3540,6 +3905,27 @@ def decide(event: dict):
     return DELEGATE_RULE
 
 
+class UnreadableSkillPayload(Exception):
+    """A PreSkillShellCommand input without a Bash or PowerShell command (logged)."""
+
+
+def decide_skill(event: dict):
+    """PreSkillShellCommand (client 2.1.332 and later): a skill's load-time
+    `!`command`` line, which never reaches PreToolUse. It gets the rules of the
+    tool that would run it (`tool_name` Bash or PowerShell, `tool_input.command`):
+    in a master session the Bash or PowerShell rules, in a subagent (agent_id
+    set) nothing. A payload of any other shape is allowed and logged: a guard
+    that cannot read it must not stop skills from loading."""
+    tool_input = event.get("tool_input")
+    if event.get("tool_name") not in ("Bash", "PowerShell") or not isinstance(tool_input, dict) \
+            or not isinstance(tool_input.get("command"), str):
+        log_error(UnreadableSkillPayload(), "PreSkillShellCommand")
+        return None
+    # decide() returns None in a subagent (agent_id set), so only a master
+    # session ever sees this message
+    return SKILL_RULE if decide(event) else None
+
+
 def main(state: dict) -> None:
     raw = sys.stdin.buffer.read()
     try:
@@ -3549,10 +3935,12 @@ def main(state: dict) -> None:
     if not isinstance(event, dict):
         return
     state["tool"] = event.get("tool_name")
-    reason = decide(event)
+    skill = event.get("hook_event_name") == "PreSkillShellCommand"
+    reason = decide_skill(event) if skill else decide(event)
     if reason:
         sys.stdout.buffer.write(deny(reason).encode("ascii"))
         sys.stdout.buffer.flush()
+        log_refusal(event, reason)  # after the refusal is out; never raises
 
 
 def run() -> None:

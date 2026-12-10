@@ -1,9 +1,23 @@
 {
-  "description": "DR NO (model-guard): one PreToolUse hook on every tool. It never blocks by failing: the command ends with exit 0 and onFailure is continue.",
+  "description": "DR NO (model-guard): one PreToolUse hook on every tool, and the same command on PreSkillShellCommand for a skill's load-time shell commands. It never blocks by failing: the command ends with exit 0 and onFailure is continue.",
   "hooks": {
     "PreToolUse": [
       {
         "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "POSIXLY_CORRECT=1; unset -f sh 2>/dev/null; sh \"${CLAUDE_PLUGIN_ROOT}/scripts/dr-no.sh\"; exit 0",
+            "timeout": 10,
+            "statusMessage": "model-guard",
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "PreSkillShellCommand": [
+      {
+        "matcher": "Bash|PowerShell",
         "hooks": [
           {
             "type": "command",
