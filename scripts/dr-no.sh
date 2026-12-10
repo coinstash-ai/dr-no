@@ -15,6 +15,10 @@ POSIXLY_CORRECT=1; unset -f command python3 python py printf true test 2>/dev/nu
 { true 3<&0; } 2>/dev/null || exec </dev/null  # closed stdin: a $( ) pipe must not take fd 0
 case $0 in */*) g=${0%/*}/model_guard.py;; *) g=model_guard.py;; esac
 test -f "$g" || exit 0
+# dr_no_run.py runs the guard from hash-checked bytecode where it may (see the
+# stub); without it, the guard runs from source as before.
+r=${g%model_guard.py}dr_no_run.py
+test -f "$r" || r=$g
 case ${OSTYPE-}:${OS-} in
 msys*|cygwin*|*:Windows_NT) ;;
 *)
@@ -29,7 +33,7 @@ msys*|cygwin*|*:Windows_NT) ;;
       && test ! -x /Applications/Xcode.app/Contents/Developer/usr/bin/python3; then
     case $(command -v python3) in /usr/bin/python3) exit 0;; esac
   fi
-  o=$(command python3 -I "$g" 2>/dev/null) || exit 0
+  o=$(command python3 -I "$r" 2>/dev/null) || exit 0
   case $o in '{"hookSpecificOutput"'*) printf '%s' "$o";; esac
   exit 0;;
 esac
@@ -42,7 +46,7 @@ i=${i%x}
 for p in "py -3" python3 python; do
   command -v "${p%% *}" >/dev/null 2>&1 || continue
   # $p unquoted on purpose: "py -3" is a program and its option.
-  o=$(printf '%s' "$i" | command $p -I "$g" 2>/dev/null) || continue
+  o=$(printf '%s' "$i" | command $p -I "$r" 2>/dev/null) || continue
   case $o in '{"hookSpecificOutput"'*) printf '%s' "$o";; esac
   exit 0
 done

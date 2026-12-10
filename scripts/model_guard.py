@@ -3,7 +3,9 @@
 Main session (no agent_id in hook input):
   - may read, plan, monitor and delegate, and do small jobs itself;
   - file tools (Edit, Write, NotebookEdit) within a change budget: at most
-    BUDGET_MAX calls in any rolling BUDGET_WINDOW seconds per session;
+    BUDGET_MAX calls in any rolling BUDGET_WINDOW seconds per session, never
+    on git configuration or Claude Code settings, hook, plugin or MCP files
+    (config_file);
   - Bash commands must pass an allowlist of two classes: reads, and local
     changes (listed git and gh changes, mkdir/touch/cp/mv/rm inside the
     working directory or /tmp, and test and build runners), each with
@@ -31,8 +33,11 @@ everything. It is for headless, SDK and CI sessions that have no Agent tool;
 only the person who starts the process can set it.
 """
 import json
+import ntpath
 import os
+import posixpath
 import re
+import shlex
 import sys
 import time
 
@@ -63,9 +68,28 @@ LAUNCH_RULE = (
 DELEGATE_RULE = (
     "[model-guard] Blocked in the master session. The master does small jobs "
     "itself (file edits within the budget, reads, listed git, gh, file and test "
-    "commands) and delegates the rest: launch a subagent (Agent tool, with "
-    "`model` and `effort`) and continue from its report. " + MODEL_GUIDE
-    + " " + POLICY_NOTE
+    "commands); delegate the rest to a subagent (Agent tool, with `model` and "
+    "`effort`) and continue from its report. " + MODEL_GUIDE + " " + POLICY_NOTE
+)
+# A refused Bash command of a common fixable shape gets the reason and the fix
+# instead of the general list (see shell_hint).
+HINT_RULE = (
+    "[model-guard] Blocked in the master session: %s. To keep it a small job: %s "
+    "Otherwise delegate to a subagent (Agent tool, with `model` and `effort`) "
+    "and continue from its report. " + POLICY_NOTE
+)
+# Tools a subagent cannot use on the master's behalf: they act on the master's
+# own session (its checkout, its final answer), so "delegate" is no answer.
+_WORKTREE = ("it would move the master's own session to another checkout",
+             "Stay in this checkout; a subagent can still work in its own worktree.")
+NOT_AVAILABLE = {
+    "EnterWorktree": _WORKTREE, "ExitWorktree": _WORKTREE,
+    "StructuredOutput": ("it is a headless session's own final answer",
+                         "Give the answer as plain text."),
+}
+NOT_AVAILABLE_RULE = (
+    "[model-guard] %s is not available in the master session: %s, and a "
+    "subagent cannot do that for the master. %s " + POLICY_NOTE
 )
 # Change budget for the master's file tools: at most BUDGET_MAX calls in any
 # rolling BUDGET_WINDOW seconds, counted per session in BUDGET_DIR.
@@ -78,6 +102,13 @@ BUDGET_RULE = (
     "with `model` and `effort`). The budget frees up in %d minute(s). " + POLICY_NOTE
 )
 
+CONFIG_RULE = (
+    "[model-guard] Settings and git configuration edits are delegated: the master "
+    "does not write Claude Code settings, hook, plugin or MCP files or git "
+    "configuration; launch a subagent (Agent tool, with `model` and `effort`) for "
+    "this edit and continue from its report. " + MODEL_GUIDE + " " + POLICY_NOTE
+)
+
 ERROR_LOG = "~/.claude/logs/model-guard-errors.log"
 ERROR_LOG_MAX = 1 << 20  # stop appending once the log reaches 1 MiB
 
@@ -87,7 +118,8 @@ MASTER_TOOLS = {
     "Read", "Grep", "Glob", "LS", "ToolSearch", "Agent", "Task", "SendMessage",
     "ListAgents", "AskUserQuestion", "Skill", "Workflow", "TaskStop",
     "TaskOutput", "TaskGet", "TaskList", "TaskCreate", "TaskUpdate",
-    "McpTaskCheck", "ScheduleWakeup", "CronList", "WebSearch", "WebFetch",
+    "McpTaskCheck", "ScheduleWakeup", "CronList", "CronCreate", "CronDelete",
+    "WebSearch", "WebFetch",
     "TodoWrite", "EnterPlanMode", "ExitPlanMode", "ReportFindings",
     "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool",
     "LSP", "PushNotification",
@@ -144,17 +176,20 @@ SAFE_CMDS = {
     "sort", "uniq", "cut", "tr", "basename", "dirname", "cd", "true", "env",
     "comm", "diff", "cmp", "realpath", "readlink", "id", "uname", "hostname",
     "test", "[", "sleep", "shasum", "sha256sum", "md5", "ps", "printenv", "nl",
-    "column",
+    "column", "base64", "pgrep", "uuidgen",
 }
 SAFE_SUB = {
     "git": {"status", "log", "diff", "show", "rev-parse", "ls-files", "blame",
             "describe", "shortlog", "grep", "rev-list", "merge-base", "ls-tree",
-            "cat-file", "for-each-ref", "ls-remote"},
-    "kubectl": {"get", "describe", "logs", "top", "version", "explain"},
+            "cat-file", "for-each-ref", "ls-remote", "cherry"},
+    "kubectl": {"get", "describe", "logs", "top", "version", "explain", "api-resources"},
     "gh": {"pr view", "pr list", "pr checks", "pr diff", "pr status",
            "run view", "run list", "run watch", "repo view", "repo list",
            "issue view", "issue list", "search", "api", "auth status"},
 }
+# kubectl commands that read only with this second word, right after the first.
+KUBECTL_READ_PAIRS = {"rollout": {"status", "history"},
+                      "config": {"get-contexts", "current-context"}, "auth": {"can-i"}}
 # Options allowed before the subcommand. Anything else there is denied, so an
 # unknown value-taking flag cannot swallow the real subcommand.
 # No --git-dir, --work-tree or --bare (which makes the working directory the
@@ -398,7 +433,9 @@ def git_tag_safe(args: list) -> bool:
     """Bare `git tag`, or listing with -l/--list and patterns."""
     listing, positional = False, False
     for w in args:
-        if w in TAG_BOOL or re.match(r"^-n[0-9]+$", w):
+        if w in BRANCH_LIST_VALUE:  # --contains X, --points-at X, ...: list mode, X a commit or pattern
+            listing = True
+        elif w in TAG_BOOL or re.match(r"^-n[0-9]+$", w):
             listing = listing or w in ("-l", "--list")
         elif w.startswith("--") and "=" in w and w.split("=", 1)[0] in TAG_VALUE_EQ:
             pass
@@ -464,10 +501,15 @@ def sub_is_safe(cmd: str, args: list) -> bool:
         return False
     after = args[i:]
     if cmd == "kubectl":
+        if pos[0] in KUBECTL_READ_PAIRS:  # rollout restart, config use-context, ... change
+            return after[:1] != [] and after[0] in KUBECTL_READ_PAIRS[pos[0]]
         return pos[0] in SAFE_SUB["kubectl"]
     if cmd == "gh":
         if pos[0] == "api":
             return gh_api_safe(after)
+        if pos == ["auth", "status"] and any(long_hit(w, {"--show-token"}) or cluster_has(w, "t", "h")
+                                             for w in after):
+            return False  # -t/--show-token prints the token
         return pos[0] == "search" or " ".join(pos) in SAFE_SUB["gh"]
     sub = pos[0]  # git
     if sub in GIT_SPECIAL:
@@ -487,6 +529,8 @@ def sub_is_safe(cmd: str, args: list) -> bool:
 def simple_cmd_safe(cmd: str, args: list) -> bool:
     if cmd == "env":
         return not args
+    if cmd == "base64":  # macOS: -o/--output FILE writes a file
+        return not any(long_hit(w, {"--output"}) or cluster_has(w, "o", "biw") for w in args)
     if cmd == "hostname":  # `hostname NAME` sets the host name
         return all(w.startswith("-") for w in args)
     if cmd == "printf":  # `printf -v VAR` assigns a shell variable
@@ -679,6 +723,499 @@ def real(p) -> str:
     return r + "/"
 
 
+# Git configuration and Claude Code settings, hook, plugin and MCP files. The
+# master may not write them with its file tools, nor with cp, mv, rm, touch,
+# mkdir or `git mv`: a line there runs a program later (core.fsmonitor in
+# ~/.gitconfig runs on the next `git status`; a hook, a status line or an MCP
+# server runs in the next session) or undoes the managed environment (a
+# settings `env` with GIT_CONFIG_PARAMETERS). Paths are compared lower-cased,
+# with `/` separators and a trailing `/` (see _canon).
+WINDOWS = os.name == "nt" or sys.platform.startswith(("win", "cygwin", "msys"))
+# Names refused at any depth: project settings load from the project folder
+# and its parents, and a project's .mcp.json from its folder.
+_CONFIG_END = (
+    "/.claude/settings.json/", "/.claude/settings.local.json/",  # user and project settings
+    "/.mcp.json/",  # project MCP servers (the exact name: .mcp.json.example is fine)
+    "/com.anthropic.claudecode.plist/",  # macOS managed preferences domain (a unique name)
+)
+_CONFIG_IN = ("/.claude/plugins/", "/.claude/hooks/")  # inside one of these, at any depth
+# Absolute locations only: system git config and the managed-settings folders
+# on macOS, Linux and Windows (any drive). The home-directory files (~/.gitconfig*,
+# ~/.config/git/config, ~/.claude.json, the managed-settings caches) and the
+# env-named ones come from config_concrete.
+_CONFIG_ABS = re.compile(
+    r"^/(private/)?etc/(gitconfig/$|claude-code/)"
+    r"|^/usr/(local/)?etc/gitconfig/$|^/opt/homebrew/etc/gitconfig/$|^/home/linuxbrew/\.linuxbrew/etc/gitconfig/$"
+    r"|^/library/developer/commandlinetools/usr/share/git-core/gitconfig/$"
+    r"|^/applications/xcode[^/]*\.app/contents/developer/usr/share/git-core/gitconfig/$"
+    r"|^/library/application support/claudecode/"
+    r"|^/[a-z]:/program files( \(x86\))?/git/((mingw(32|64)|usr)/)?etc/gitconfig/$"
+    r"|^/[a-z]:/programdata/git/config/$|^/[a-z]:/program files/claudecode/")
+# Keys of a settings file whose string value is a command Claude Code runs.
+_HELPER_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper",
+                "gcpAuthRefresh")
+_SYSTEM_GITCONFIG = (
+    "/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig",
+    "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+    "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
+    "C:\\Program Files\\Git\\etc\\gitconfig", "C:\\ProgramData\\Git\\config",
+)
+_MANAGED_DIR = ("C:\\Program Files\\ClaudeCode" if WINDOWS else "/Library/Application Support/ClaudeCode"
+                if sys.platform == "darwin" else "/etc/claude-code")
+_config_cache = {}
+
+
+# Windows 8.3 short names of these files and folders (`.claude` is CLAUDE~1,
+# `.gitconfig` GITCON~1, `settings.json` SETTIN~1.JSO): refused wherever they
+# appear, to be safe, since the long name they stand for is not known here.
+_CONFIG_SHORT = re.compile(r"/(claude~\d+|gitcon~\d+|(mcp|claude|settin|remote|policy|manage)~\d+\.jso"
+                           r"|config~\d+/git)/")
+
+
+def git_dir_in(path) -> bool:
+    """A `.git` folder in the path (`/`, `\\` or `=` separated), also as Windows
+    reads one: a drive prefix, trailing dots and spaces and a `:stream` suffix
+    dropped (`.git.`, `.git::$DATA`), and an 8.3 short name like `GIT~1`."""
+    for x in re.split(r"[/\\=]", str(path)):
+        x = re.sub(r"^[A-Za-z]:(?=.)", "", x).split(":", 1)[0].rstrip(". ").lower()
+        if x == ".git" or re.fullmatch(r"git~[0-9]+", x):
+            return True
+    return False
+
+
+def _canon(p: str) -> str:
+    """Lower case, `/` separators, a leading and a trailing `/`. On Windows a
+    name loses trailing dots and spaces and anything from a `:` (Windows does
+    the same: `settings.json.` and `settings.json::$DATA` are that file)."""
+    if WINDOWS:
+        parts = p.replace("\\", "/").split("/")
+        p = "/".join(parts[:1] + [x.split(":", 1)[0].rstrip(". ") or x for x in parts[1:]])
+    p = p.lower().rstrip("/")
+    return ("" if p.startswith("/") else "/") + p + "/"
+
+
+def _path_forms(p, cwd=None) -> set:
+    """The path as written (`~` expanded, made absolute against cwd, `..` and
+    `.` removed) and, on the platform it names, with symlinks resolved: both
+    after that text clean-up and the way the system walks it (a `..` after a
+    linked folder leaves the link's target, not the link)."""
+    key = ("forms", str(p), str(cwd), WINDOWS)  # once per path in one hook run
+    if key in _config_cache:
+        return _config_cache[key]
+    mod = ntpath if WINDOWS else posixpath
+    p = mod.expanduser(str(p))
+    if cwd:
+        p = mod.join(str(cwd), p)
+    n = mod.normpath(p)
+    forms = _config_cache[key] = {_canon(n)}
+    if WINDOWS == (os.name == "nt"):
+        for x in {n, p}:
+            try:
+                forms.add(_canon(os.path.realpath(x)))
+            except (OSError, ValueError):
+                pass
+    return forms
+
+
+def _git_value(v: str) -> str:
+    out, quoted, i = "", False, 0
+    while i < len(v):
+        c = v[i]
+        if c == '"':
+            quoted = not quoted
+        elif c == "\\" and i + 1 < len(v):
+            i += 1
+            out += {"n": "\n", "t": "\t"}.get(v[i], v[i])
+        elif c in ";#" and not quoted:
+            break
+        else:
+            out += c
+        i += 1
+    return out.strip()
+
+
+CONFIG_READ_MAX = 1 << 20  # a git config or settings file larger than this is not read
+CONFIG_SCAN_SECONDS = 0.25  # time for the include and settings scan of one hook run
+
+
+def _read_capped(path: str) -> str:
+    """The text of a small file; "" when it is missing, unreadable or larger
+    than CONFIG_READ_MAX (then it adds nothing: no includes, no scripts)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(CONFIG_READ_MAX + 1)
+    except (OSError, ValueError):
+        return ""
+    return "" if len(data) > CONFIG_READ_MAX else data.decode("utf-8", errors="replace")
+
+
+def _git_includes(path: str) -> list:
+    """The include.path and includeIf.*.path values of one git config file,
+    resolved as git does (`~`, and relative to the including file)."""
+    found, section = [], ""
+    for line in _read_capped(path).splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            m = re.match(r'\[\s*([A-Za-z0-9.-]+)\s*("(?:[^"\\]|\\.)*")?\s*\]', s)
+            section, s = (m.group(1).lower(), s[m.end():].strip()) if m else ("", "")
+        m = re.match(r"path\s*=(.*)", s, re.I)
+        if m and section.startswith("include"):
+            v = _git_value(m.group(1))
+            if v:
+                v = os.path.expanduser(v)
+                found.append(v if os.path.isabs(v) else os.path.join(os.path.dirname(path), v))
+    return found
+
+
+def _repo_git_configs(cwd) -> list:
+    """The config files of the repository at cwd (for their include targets);
+    the last item is the folder that holds `.git` (the repository root)."""
+    d = os.path.abspath(cwd)
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isfile(g):
+            with open(g, encoding="utf-8", errors="replace") as f:
+                g = os.path.join(d, f.read().split("gitdir:", 1)[-1].strip())
+        if os.path.isdir(g):
+            out = [os.path.join(g, "config"), os.path.join(g, "config.worktree")]
+            if os.path.isfile(os.path.join(g, "commondir")):
+                with open(os.path.join(g, "commondir"), encoding="utf-8", errors="replace") as f:
+                    out.append(os.path.join(g, f.read().strip(), "config"))
+            return out + [d]
+        if os.path.dirname(d) == d:
+            return []
+        d = os.path.dirname(d)
+
+
+def _strings_under(v, keys, out: list) -> None:
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k in keys and isinstance(x, str):
+                out.append(x)
+            elif k == "args" and isinstance(x, list):
+                out.extend(a for a in x if isinstance(a, str))
+            else:
+                _strings_under(x, keys, out)
+    elif isinstance(v, list):
+        for x in v:
+            _strings_under(x, keys, out)
+
+
+def _command_paths(command: str, env: dict, project) -> list:
+    """Absolute paths named in a hook or helper command: the scripts it runs."""
+    words = command.split()
+    try:
+        words += shlex.split(command)
+    except ValueError:
+        pass
+    out = []
+    for w in words:
+        w = w.strip("\"'")
+        for name, value in env.items():
+            if value:
+                w = re.sub(r"\$(\{%s\}|%s(?![A-Za-z0-9_]))|%%%s%%" % (name, name, name),
+                           lambda _: value.replace("\\", "/"), w)
+        if w[:1] == "~":
+            w = os.path.expanduser(w)
+        if "$" in w or "%" in w or w[:1] == "-" or not re.search(r"[/\\]", w):
+            continue
+        if w[:1] in "/\\" or re.match(r"[A-Za-z]:[/\\]", w):
+            out.append(w)
+        elif project:
+            out.append(os.path.join(project, w))
+    return out
+
+
+def config_concrete(cwd=None):
+    """(file forms, folder forms) of the configuration files this machine and
+    this session name: environment overrides (CLAUDE_CONFIG_DIR,
+    XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM), the targets of git
+    includes, and the scripts that settings hooks and helpers run. Each part is
+    best effort: what cannot be read adds nothing."""
+    key = ("concrete", str(cwd), WINDOWS)
+    if key in _config_cache:
+        return _config_cache[key]
+    mod = ntpath if WINDOWS else posixpath
+    home = mod.expanduser("~")
+    homes = [h for h in {home, os.environ.get("HOME"), os.environ.get("USERPROFILE")} if h]
+    ccd = os.environ.get("CLAUDE_CONFIG_DIR") or mod.join(home, ".claude")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or mod.join(home, ".config")
+    caches = ("settings.json", "settings.local.json", "remote-settings.json",
+              "remote-settings-consent.json", "policy-limits.json")
+    files = [mod.join(h, n) for h in homes for n in (".gitconfig", ".claude.json")]
+    files += [mod.join(h, ".config", "git", "config") for h in homes]
+    files += [mod.join(xdg, "git", "config"), mod.join(ccd, ".claude.json")]
+    files += [mod.join(d, n) for d in {ccd, mod.join(home, ".claude")} for n in caches]
+    files += [os.environ[v] for v in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if os.environ.get(v)]
+    git_files = [mod.join(h, ".gitconfig") for h in homes] + [mod.join(xdg, "git", "config")]
+    git_files += [os.environ[v] for v in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if os.environ.get(v)]
+    system = list(_SYSTEM_GITCONFIG)
+    for d in os.environ.get("PATH", "").split(os.pathsep):  # $(prefix)/etc/gitconfig of the git on PATH
+        g = os.path.join(d, "git.exe" if os.name == "nt" else "git")
+        if d and os.path.isfile(g):
+            for x in {g, os.path.realpath(g)}:
+                prefix = os.path.dirname(os.path.dirname(x))
+                system += [os.path.join(prefix, "etc", "gitconfig"),
+                           os.path.join(prefix, "mingw64", "etc", "gitconfig")]
+            break
+    files += system
+    dirs = [mod.join(ccd, "plugins"), mod.join(ccd, "hooks"), _MANAGED_DIR]
+    projects = []
+    if cwd:
+        projects.append(str(cwd))
+        try:
+            top = _repo_git_configs(cwd)[-1]
+            if top not in projects and os.path.isdir(top):
+                projects.append(top)
+        except Exception:
+            pass
+    # git: include targets, read from every git config file git would read here
+    # (git config files only; capped in size, count and time: past a cap, no more)
+    queue = git_files + system
+    try:
+        queue += _repo_git_configs(cwd)[:-1] if cwd else []
+    except Exception:
+        pass
+    seen, deadline = set(), time.monotonic() + CONFIG_SCAN_SECONDS
+    while queue and len(seen) < 64 and time.monotonic() < deadline:
+        f = queue.pop(0)
+        if f in seen:
+            continue
+        seen.add(f)
+        try:
+            inc = _git_includes(f)
+        except Exception:
+            continue
+        files += inc
+        queue += inc
+    # Claude Code: scripts named by hooks, the status line, file suggestions and helpers
+    settings = [os.path.join(ccd, n) for n in ("settings.json", "settings.local.json", "remote-settings.json")]
+    settings += [os.path.join(p, ".claude", n) for p in projects for n in ("settings.json", "settings.local.json")]
+    settings.append(os.path.join(_MANAGED_DIR, "managed-settings.json"))
+    try:
+        d = os.path.join(_MANAGED_DIR, "managed-settings.d")
+        settings += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(".json")]
+    except OSError:
+        pass
+    env = {"HOME": home, "USERPROFILE": os.environ.get("USERPROFILE") or home,
+           "CLAUDE_CONFIG_DIR": ccd, "CLAUDE_PROJECT_DIR": projects[0] if projects else ""}
+    for s in settings:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            data = json.loads(_read_capped(s) or "{}")
+            commands = []
+            _strings_under({k: data[k] for k in ("hooks", "statusLine", "fileSuggestion") if k in data},
+                           {"command"}, commands)
+            commands += [data[k] for k in _HELPER_KEYS if isinstance(data.get(k), str)]
+            for c in commands:
+                files += _command_paths(c, env, projects[0] if projects else None)
+        except Exception:
+            continue
+    file_forms = set().union(*(_path_forms(f) for f in files))
+    dir_forms = tuple(set().union(*(_path_forms(d) for d in dirs)))
+    home_forms = set().union(*(_path_forms(h) for h in homes))
+    _config_cache[key] = file_forms, dir_forms, home_forms
+    return _config_cache[key]
+
+
+def config_file(p, cwd=None) -> bool:
+    """p (relative paths against cwd) is a git configuration file or a Claude
+    Code settings, hook, plugin or MCP file, as written or after symlinks."""
+    key = ("file", str(p), str(cwd), WINDOWS)  # once per path in one hook run
+    if key not in _config_cache:
+        _config_cache[key] = _config_file(p, cwd)
+    return _config_cache[key]
+
+
+def _config_file(p, cwd) -> bool:
+    forms = _path_forms(p, cwd)
+    if any(f.endswith(_CONFIG_END) or any(d in f for d in _CONFIG_IN) or _CONFIG_ABS.match(f)
+           or WINDOWS and _CONFIG_SHORT.search(f) for f in forms):
+        return True
+    files, dirs, homes = config_concrete(cwd)
+    return any(f in files or f.startswith(dirs)
+               or f[:f.rstrip("/").rfind("/") + 1] in homes and f.rstrip("/").rsplit("/", 1)[-1].startswith(".gitconfig")
+               for f in forms)  # ~/.gitconfig and ~/.gitconfig.local, ...
+
+
+def config_parent(p, cwd=None) -> bool:
+    """p is a folder that holds such a file: moving or removing it moves the file
+    (a `.claude` folder anywhere; a folder above a file named in config_concrete)."""
+    key = ("parent", str(p), str(cwd), WINDOWS)  # once per path in one hook run
+    if key not in _config_cache:
+        _config_cache[key] = _config_parent(p, cwd)
+    return _config_cache[key]
+
+
+def _config_parent(p, cwd) -> bool:
+    files, dirs, homes = config_concrete(cwd)
+    held = files.union(dirs).union(homes)
+    return any(f.rstrip("/").rsplit("/", 1)[-1] == ".claude" or _CONFIG_ABS.match(f)
+               or any(c != f and c.startswith(f) for c in held) for f in _path_forms(p, cwd))
+
+
+def _tree_writes_config(src: str, roots: list, cwd=None) -> bool:
+    """Copying or moving the folder src to each of roots would create a config
+    file (more than 2,000 entries: assume it would)."""
+    n, errors = 0, []
+    for top, subdirs, names in os.walk(src, onerror=errors.append):
+        if errors:
+            return True  # a folder that cannot be read: its contents are not known
+        for name in subdirs + names:
+            n += 1
+            if n > 2000:
+                return True
+            rel = os.path.relpath(os.path.join(top, name), src)
+            if any(config_file(os.path.join(r, rel), cwd) for r in roots):
+                return True
+    return bool(errors)
+
+
+# Paths that earlier commands of the one being classified write (made or
+# filled folders, files, > targets), set by classify_shell before it checks
+# each simple command: a folder made or filled there has contents unknown at
+# check time.
+_written = {"made": [], "redirected": [], "k": 0, "looped": False}
+
+
+def _fresh(path: str, missing=True) -> bool:
+    """An earlier command writes path, a file inside it or a folder that holds
+    it (in a loop: any other command; and every > target of the whole
+    command); or path is missing at check time and missing is True, or an
+    earlier command could have made it."""
+    k, looped = _written["k"], _written["looped"]
+    if not os.path.lexists(os.path.expanduser(path)):
+        return missing or k > 0 or looped
+    p = os.path.realpath(os.path.expanduser(path)).lower().rstrip("/\\")
+    earlier = list(_written["redirected"])
+    for j, ws in enumerate(_written["made"]):
+        if j < k or looped and j != k:
+            earlier += ws
+    return any(p == w or p.startswith(w + "/") or w.startswith(p + "/") for w in earlier)
+
+
+def segment_writes(words: list, cwd) -> list:
+    """The paths one simple command makes or fills: mkdir and touch operands,
+    the destination of cp, mv and `git mv` (last operand, or -t DIR)."""
+    ws = [w for w in words if not SAFE_ENV.match(w)]
+    name = ws[0].rsplit("/", 1)[-1] if ws else ""
+    if name == "git" and "mv" in ws:
+        name, ws = "mv", ws[ws.index("mv"):]
+    if name not in FILE_CHANGE:
+        return []
+    ops = [w for w in ws[1:] if not w.startswith("-")]
+    if name in ("cp", "mv"):
+        ops = ops[-1:] + [w[2:] or "" for w in ws if w.startswith("-t")] \
+            + [w.partition("=")[2] for w in ws if w.startswith("--target-directory=")]
+    elif name not in ("mkdir", "touch"):
+        return []
+    return [_written_form(w, cwd) for w in ops if w]
+
+
+def _written_form(w, cwd) -> str:
+    key = ("written", str(w), str(cwd))
+    if key not in _config_cache:
+        p = os.path.join(cwd or "", os.path.expanduser(w))
+        try:
+            p = os.path.realpath(p)
+        except (OSError, ValueError):  # a NUL byte (Python 3.14 raises): no shell passes one
+            p = os.path.normpath(p)
+        _config_cache[key] = p.lower().rstrip("/\\")
+    return _config_cache[key]
+
+
+def _expand(word, full):
+    """The paths an operand names now: a glob operand (an unquoted *, ? or [)
+    becomes its matches on disk, sorted as the shell sorts them; [] when it
+    matches nothing (the shell then passes it as written)."""
+    if not getattr(word, "glob", False):
+        return [full(word)]
+    try:
+        import glob  # only here: importing it costs every hook run about 1 to 5 ms
+        return sorted(glob.glob(os.path.expanduser(full(word))))
+    except Exception:
+        return []
+
+
+def config_change(cmd: str, args: list, base, cwd=None) -> bool:
+    """cp, mv, rm, touch, mkdir (or `git mv`, as mv) whose operands, resolved
+    against base, would write, replace, move or remove a config file (cwd: the
+    session's, for the files its project names). A glob is expanded now and
+    every match checked; a glob destination that matches nothing is refused."""
+    ops, target, i, ended = [], None, 0, False
+    while i < len(args):  # operands as tmp_operands_only reads them
+        w = args[i]
+        if ended or not w.startswith("-") or w == "-":
+            ops.append(w)
+        elif w == "--":
+            ended = True
+        elif cmd in ("cp", "mv") and ("t" in w and w[1] != "-" or long_hit(w, {"--target-directory"})):
+            target = w.partition("=")[2] if w[1] == "-" else w[w.index("t") + 1:]
+            if not target and i + 1 < len(args):
+                target, i = args[i + 1], i + 1
+        elif w in TMP_OPERAND_CMDS.get(cmd, ()):
+            i += 1
+        i += 1
+    full = (lambda w: os.path.join(base, w)) if base else (lambda w: w)
+    t_dir = target is not None  # -t DIR: always a folder
+    if t_dir:
+        targets = _expand(target, full)
+        if len(targets) != 1:
+            return True  # a -t glob that matches nothing, or several folders
+        target = targets[0]
+    paths = []
+    for w in ops:
+        found = _expand(w, full)
+        if not found and (cmd in ("touch", "mkdir") or w is ops[-1] and cmd in ("cp", "mv") and not t_dir):
+            return True  # a glob destination that matches nothing
+        paths += found or [full(w)]
+    if cmd in ("cp", "mv") and target is None and len(paths) > 1:
+        target, paths = paths[-1], paths[:-1]
+    if cmd in ("cp", "mv") and target is not None:
+        t = target
+        if config_file(t, cwd):
+            return True
+        # A folder whose contents are not known at check time (made or filled by
+        # this same command) could hold .claude/settings.json at any depth:
+        # refused for mv and a recursive cp. Into a folder that holds config
+        # files (.claude, ~), also any source missing now or ending in / or /.
+        deep = cmd == "mv" or any(w[:1] == "-" and w[1:2] != "-" and set(w[1:]) & set("Rra")
+                                  or long_hit(w, {"--recursive", "--archive"}) for w in args)
+        parent = config_parent(t, cwd)
+        for s in paths:
+            if parent and (_fresh(s) or s.endswith(("/", "/.", "\\", "\\."))) or deep and _fresh(s, False):
+                return True
+        t_dir = t_dir or t.endswith(("/", "\\")) or os.path.isdir(os.path.expanduser(t))
+        for s in paths:
+            into = os.path.join(t, os.path.basename(s.rstrip("/\\")))
+            if t_dir and config_file(into, cwd):
+                return True
+            src = os.path.expanduser(s)
+            if os.path.isdir(src) and _tree_writes_config(src, [into, t] if t_dir else [t], cwd):
+                return True
+        removed = paths if cmd == "mv" else []
+    else:
+        if any(config_file(w, cwd) for w in paths):
+            return True
+        removed = paths if cmd in ("rm", "mv") else []
+    return any(config_file(w, cwd) or config_parent(w, cwd) for w in removed)
+
+
+def config_git_mv(args: list, cwd) -> bool:
+    """`git [-C DIR]... mv ...` that would move a config file in or out."""
+    dirs, i = [], 0
+    while i < len(args) and args[i][:1] == "-":
+        if args[i] == "-C" and i + 1 < len(args):
+            dirs.append(args[i + 1])
+            i += 1
+        i += 1
+    if args[i:i + 1] != ["mv"]:
+        return False
+    base = os.path.join(cwd or "", *dirs) if cwd or dirs else None
+    return config_change("mv", args[i + 1:], base, cwd)
+
+
 # Checks for option values that name a file or a repository (others: non-empty).
 VALUE_CHECKS = {"-F": path_ok, "--body-file": path_ok, "-R": literal, "--repo": literal}
 
@@ -735,7 +1272,7 @@ def git_change(args: list, cwd) -> bool:
     dirs, i = [], 0
     while i < len(args) and args[i][:1] == "-":
         if args[i] == "-C" and i + 1 < len(args) and path_ok(args[i + 1]) \
-                and ".git" not in args[i + 1].lower().split("/"):
+                and not git_dir_in(args[i + 1]):
             dirs.append(args[i + 1])
             i += 2
         elif args[i] in GLOBAL_BOOL["git"]:
@@ -779,8 +1316,12 @@ def local_change(words: list, cwd=None, moved=False) -> bool:
     globs, b = [w for w in words if w.glob], real(BUDGET_DIR)
     for w in args if cmd in FILE_CHANGE else ():
         f = real(os.path.join(cwd, w)) if cwd else "-"  # no cwd: cannot be resolved
-        if re.search(r"(^|[/=])\.git(/|$)", w, re.I) or f.startswith(b) or b.startswith(f):
+        if git_dir_in(w) or f.startswith(b) or b.startswith(f):
             return False  # git's own files (HEAD, refs, config), or the change budget's state
+    if cmd in FILE_CHANGE and config_change(cmd, args, cwd, cwd):
+        return False  # git configuration, Claude Code settings, hooks, plugins, MCP files
+    if cmd == "git" and config_git_mv(args, cwd):
+        return False
     if cmd in FILE_CHANGE and all(w[:1] == "/" for w in globs) and tmp_operands_only(cmd, args, {}):
         return True  # every path under /tmp: as for Monitor
     if globs:
@@ -1069,7 +1610,7 @@ _ZSH_MODIFIER = re.compile(r"[A-Za-z&]")
 _SPECIAL_PARAM = set("0123456789?$#@*!-")
 
 
-def split_shell(command: str) -> list:
+def split_shell(command: str, writes=None) -> list:
     """Quote-aware split of a shell command into simple commands (lists of Words).
 
     Operators, redirects and heredocs count only outside quotes; an unquoted `#`
@@ -1079,7 +1620,8 @@ def split_shell(command: str) -> list:
     expansion that can inject or assign text (`${...}`, `$[...]`, `$_`, zsh
     `$name[...]` subscripts and `$name:x` modifiers), unquoted brace expansion
     (`{a,b}`, `{1..3}`), and any redirect that is not a read (`<`), a write to
-    /dev/null, or an fd duplication (`2>&1`).
+    /dev/null, or an fd duplication (`2>&1`). With a `writes` list, the target of
+    a `>` (or `&>`) write goes there instead (the caller checks it).
     """
     segs, words, cur = [], [], []
     st = {"have": False, "quoted": False, "redir": None, "brace": False,
@@ -1106,7 +1648,9 @@ def split_shell(command: str) -> list:
         reset_word()
         if st["redir"] == ">":
             if word != "/dev/null":
-                raise _Unsafe("redirect writes a file")
+                if writes is None:
+                    raise _Unsafe("redirect writes a file")
+                writes.append(word)
             st["redir"] = None
         elif st["redir"] == "<":
             st["redir"] = None  # input file: read only, not an argument
@@ -1423,13 +1967,21 @@ def classify_shell(command: str, cwd=None) -> int:
     command reads or makes a listed local change, 0 otherwise. Local changes
     take no $ expansion and no `cd` anywhere in the command (a relative path
     after a cd is no longer inside the working directory). Raises _Unsafe or bugs."""
-    cmds, binds, enclosing = parse_compound(split_shell(join_continuations(command)))
+    writes = []
+    cmds, binds, enclosing = parse_compound(split_shell(join_continuations(command), writes))
+    made = [segment_writes(ws, cwd) for ws in cmds]
+    redirected = [_written_form(w, cwd) for w in writes]
+    looped = any(w in ("for", "while", "until") for w in join_continuations(command).split())
+    for target in writes:  # `> FILE`: a local change when Monitor's target rule allows it
+        if target.refs or not redirect_target_ok(target, cwd):
+            return 0
     budget, level, flat = MAX_SEGMENT_CHECKS, 1, {w for ws in cmds for w in ws}
     # the branch may change before a push (gh pr merge|close -d switch too): HEAD read now is unknown
     moved = bool({"switch", "checkout", "branch", "worktree"} & flat) or any(
         {"merge", "close"} & set(ws) and "gh" in {w.rsplit("/", 1)[-1] for w in ws} for ws in cmds)
     late = "cd" in flat or ("\\\n" in command and "merge" in flat)  # merge-guard reads it as written
-    for words, inside in zip(cmds, enclosing):
+    for k, (words, inside) in enumerate(zip(cmds, enclosing)):
+        _written.update(made=made, redirected=redirected, k=k, looped=looped)  # for _fresh
         if not refs_allowed(words, binds):
             return 0
         names = sorted({r[2] for w in words for r in w.refs if r[2] in binds})
@@ -1449,7 +2001,84 @@ def classify_shell(command: str, cwd=None) -> int:
                 if names or late or not local_change(words, cwd, moved):
                     return 0
                 level = 2
-    return level
+    return 2 if writes else level
+
+
+def redirect_target_ok(target: str, cwd=None) -> bool:
+    """A `>` target: a path under /tmp (Monitor's rule, no fds), not in a .git
+    directory, and not a settings or git configuration file."""
+    if ".." in re.split(r"[/\\]", target):
+        return False  # the system walks `..` after a link from the link's target
+    if re.search(r"[*?\[]", target):
+        return False  # a glob: the file it names is not known here
+    return write_target_ok(target, {}, False) \
+        and not git_dir_in(target) and not config_file(target, cwd)
+
+
+_HINTS = {
+    "cd": ("a `cd` in a command that makes a local change",
+           "drop the `cd`; use paths relative to the working directory, or `git -C DIR`."),
+    "redirect": ("a write redirect",
+                 "write the file with the Write tool, or redirect with a single `>` into /tmp."),
+    "subst": ("command substitution, `${...}` or a `VAR=` assignment",
+              "run the commands as separate calls with the values written out."),
+    "path": ("a local change outside the working directory and /tmp",
+             "change files inside the working directory or under /tmp only."),
+    "watch": ("a long-running watch",
+              "use the Monitor tool for `-w`/`--watch`, `logs -f` or `tail -f`."),
+}
+
+
+def shell_hint(command, cwd=None):
+    """For a refused Bash command of one of five common shapes, the
+    (reason, fix) pair for the message; None otherwise. Never raises."""
+    try:
+        return _shell_hint(command, cwd)
+    except Exception:
+        return None
+
+
+def _shell_hint(command, cwd):
+    if not isinstance(command, str) or len(command) > 4000:
+        return None
+    text = join_continuations(command)
+    try:
+        segs = split_shell(text, [])
+    except _Unsafe as exc:
+        why = str(exc)
+        if "redirect" in why or "append" in why or "clobber" in why:
+            return _HINTS["redirect"]
+        if "substitution" in why or "expansion" in why or "backtick" in why:
+            return _HINTS["subst"]
+        return None
+    try:
+        split_shell(text)
+    except _Unsafe as exc:
+        if "redirect" in str(exc):
+            return _HINTS["redirect"]  # a `>` target the /tmp rule refused
+    heads = [[w for w in ws if w not in KEYWORDS] for ws in segs]
+    heads = [ws for ws in heads if ws]
+    for ws in heads:
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", ws[0]) and not SAFE_ENV.match(ws[0]):
+            return _HINTS["subst"]
+    for ws in heads:
+        name, args = ws[0].rsplit("/", 1)[-1], ws[1:]
+        if name == "kubectl" and any(w in ("-w", "--watch", "--watch-only", "-f", "--follow")
+                                     or w.startswith(("--watch=", "--follow=")) for w in args) \
+                or name == "tail" and any(w in ("-f", "-F", "--follow") or w.startswith("--follow=")
+                                          for w in args):
+            return _HINTS["watch"]
+    if any(ws[0] == "cd" for ws in heads):
+        rest = "\n".join(" ".join(shlex.quote(w) for w in ws) for ws in heads if ws[0] != "cd")
+        if rest and shell_class(rest, "Bash", cwd):
+            return _HINTS["cd"]
+        return None
+    for ws in heads:
+        name = ws[0].rsplit("/", 1)[-1]
+        if name in FILE_CHANGE and any(w[:1] in ("/", "~") and not w.startswith(("/tmp/", "/private/tmp/"))
+                                       for w in ws[1:]):
+            return _HINTS["path"]
+    return None
 
 
 def shell_class(command, tool="Bash", cwd=None) -> int:
@@ -1695,28 +2324,6 @@ def bracket_matches(text: str) -> dict:
             match[stacks[closers[c]].pop()] = i
         i += 1
     return match
-
-
-def match_close(text: str, j: int, opener: str, closer: str) -> int:
-    """Index of the bracket that closes a region starting at j, or len(text)."""
-    depth, n = 0, len(text)
-    while j < n:
-        c = text[j]
-        if c == "\\":
-            j += 2
-            continue
-        if c == "'":
-            k = text.find("'", j + 1)
-            j = n if k < 0 else k + 1
-            continue
-        if c == opener:
-            depth += 1
-        elif c == closer:
-            if depth == 0:
-                return j
-            depth -= 1
-        j += 1
-    return n
 
 
 def scan_lenient(text: str, depth: int = 0, body: bool = False):
@@ -2879,6 +3486,7 @@ def decide(event: dict):
     """The deny reason for this PreToolUse event, or None to allow it."""
     if guard_off():
         return None
+    _config_cache.clear()  # config_concrete is read once per call
     tool = event.get("tool_name")
     tool_input = event.get("tool_input")
     if tool_input is None:
@@ -2909,14 +3517,22 @@ def decide(event: dict):
         return None
     if tool in CHANGE_TOOLS:
         for p in (tool_input.get("file_path"), tool_input.get("notebook_path")):
-            if p is not None and (real(p).startswith(real(BUDGET_DIR)) or "/.git/" in real(p)):
+            if p is not None and (real(p).startswith(real(BUDGET_DIR)) or git_dir_in(p)
+                                  or git_dir_in(real(p))):
                 return DELEGATE_RULE  # the budget's own state, or git's (HEAD, refs, config)
+        cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+        for p in (tool_input.get("file_path"), tool_input.get("notebook_path")):
+            if p is not None and config_file(p, cwd):
+                return CONFIG_RULE  # git configuration, Claude Code settings, hooks, plugins, MCP
         wait = budget_wait(event)
         return BUDGET_RULE % (BUDGET_MAX, BUDGET_WINDOW // 60, wait) if wait else None
     if tool == "Bash":
         if shell_class(command, tool, event.get("cwd")):
             return None
-        return DELEGATE_RULE
+        hint = shell_hint(command, event.get("cwd"))
+        return HINT_RULE % hint if hint else DELEGATE_RULE
+    if tool in NOT_AVAILABLE:
+        return NOT_AVAILABLE_RULE % ((tool,) + NOT_AVAILABLE[tool])
     if tool == "PowerShell":  # one plain read; no local changes (see ps_class)
         return None if powershell_read(command, tool) else PS_RULE
     if tool.startswith("mcp__") and mcp_is_read_only(tool):
