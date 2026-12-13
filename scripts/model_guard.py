@@ -11,7 +11,8 @@ Main session (no agent_id in hook input):
     working directory or /tmp, and test and build runners), each with
     argument checks. Monitor commands (watching is a core master job) are
     denied only when a lenient scan finds a command that clearly changes
-    things.
+    things or runs code (an agent CLI, an interpreter, a script, inline
+    shell code).
   - PowerShell commands must be one read in plain literal words (a listed
     cmdlet with listed parameters, a git, gh or kubectl read, or
     `TOOL --version`); PowerShell has no local-change class.
@@ -93,6 +94,32 @@ DELEGATE_RULE = (
     "commands); delegate the rest to a subagent (Agent tool, with `model` and "
     "`effort`) and continue from its report. " + MODEL_GUIDE + " " + POLICY_NOTE
 )
+# A Monitor command that runs code (an agent CLI, an interpreter, a script or
+# inline shell code) gets its own reason; command_at sets the flag.
+MONITOR_CODE_RULE = (
+    "[model-guard] Blocked in the master session: this Monitor command runs "
+    "code (an interpreter, a script, inline shell code or an agent CLI). Run it "
+    "from a subagent (Agent tool, with `model` and `effort`) and continue from "
+    "its report, or watch with plain commands (tail, grep, gh, kubectl get, "
+    "curl, jq, sleep loops). " + MODEL_GUIDE + " " + POLICY_NOTE
+)
+# A Monitor command that sets a variable which changes which program or code
+# runs (PATH=, HOME=, LD_PRELOAD=, ...) gets its own reason.
+MONITOR_ENV_RULE = (
+    "[model-guard] Blocked in the master session: this Monitor command sets an "
+    "environment variable that changes which program runs (PATH, HOME, "
+    "LD_PRELOAD, NODE_OPTIONS, PAGER, ...). Run it from a subagent (Agent tool, "
+    "with `model` and `effort`) and continue from its report. " + MODEL_GUIDE + " "
+    + POLICY_NOTE
+)
+# A main session's Monitor command longer than MAX_MONITOR_CHARS is not read.
+MONITOR_LONG_RULE = (
+    "[model-guard] Blocked in the master session: this Monitor command is too "
+    "long to read; run it from a subagent (Agent tool, with `model` and `effort`) "
+    "and continue from its report, or watch with a shorter plain command. "
+    + MODEL_GUIDE + " " + POLICY_NOTE
+)
+_MONITOR_RUNS_CODE = [False]  # False, True (runs code) or "env" (sets a variable)
 # A refused Bash command of a common fixable shape gets the reason and the fix
 # instead of the general list (see shell_hint).
 HINT_RULE = (
@@ -297,6 +324,10 @@ MAX_SEGMENT_CHECKS = 20000
 # Longer Bash or Monitor commands are denied before parsing, so the hook always
 # answers well inside its 10 s timeout.
 MAX_COMMAND_CHARS = 65536
+# A main session's Monitor command longer than this is refused unread: twice
+# the longest real one in 30 days of transcripts (1,110 bytes, 13 Dec 2026),
+# rounded up to a whole KB. It keeps every Monitor decision short.
+MAX_MONITOR_CHARS = 3072
 # Commands for which no argument, whatever its value, can write or run a
 # program: a $ expansion is allowed in their arguments. Elsewhere an argument
 # may hold a $ expansion only of a checked for-loop variable, because an unset
@@ -379,6 +410,10 @@ def reason_class(reason: str, tool, command) -> str:
         return "config"
     if reason == PS_RULE:
         return "powershell"
+    if reason in (MONITOR_CODE_RULE, MONITOR_ENV_RULE):
+        return "monitor"
+    if reason == MONITOR_LONG_RULE:
+        return "too-long"
     if reason == DELEGATE_RULE:
         if isinstance(command, str) and len(command) > MAX_COMMAND_CHARS:
             return "too-long"
@@ -2515,6 +2550,113 @@ _DOCKER_COMPOSE_VALUE = {"-f", "--file", "-p", "--project-name", "--project-dire
 _DOCKER_COMPOSE_READS = {"logs", "ps", "config", "ls", "top", "images", "version"}
 MONITOR_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!",
                     "{", "}"}
+# Agent and model CLIs. A Monitor command that runs one (`codex exec -s
+# danger-full-access ...`, `claude -p ...`) is a worker outside these rules,
+# so Monitor refuses each as a command word wherever the scan finds one (by
+# path basename, with a Windows .exe/.cmd/.bat/.ps1 suffix dropped), and as the
+# package a runner fetches and runs. Bash and PowerShell already refuse them:
+# they are not reads.
+AGENT_CLIS = frozenset({
+    "codex", "claude", "gemini", "aider", "opencode", "cursor-agent", "goose",
+    "amp", "qwen", "crush", "copilot", "llm", "ollama",
+})
+# Runners that fetch and run a package, with the subcommand words that come
+# before it. A package is an agent CLI when its last path segment, version
+# dropped, is one or starts with one and a dash (@openai/codex,
+# @anthropic-ai/claude-code, aider-chat@1).
+AGENT_RUNNERS = {"npx": (), "pnpx": (), "bunx": (), "uvx": (), "pnpm": ("dlx",),
+                 "yarn": ("dlx",), "bun": ("x",), "pipx": ("run",), "uv": ("tool", "run")}
+_RUNNER_PACKAGE_OPTS = {"-p", "--package", "--from", "--spec"}
+_RUNNER_VALUE_OPTS = _RUNNER_PACKAGE_OPTS | {
+    "--with", "--with-editable", "--with-requirements", "--python", "--index",
+    "--index-url", "--default-index", "--extra-index-url", "-c", "--call",
+    "--directory", "--project", "--cwd"}
+
+
+# Programs that run code: interpreters (inline code, a module, a script file
+# or code on stdin), shells without -c (a script file or stdin; with -c the
+# string is scanned, see inline_code), PowerShell without inline code,
+# source/., runners that fetch and run a package (uvx, bunx, pnpx), Windows
+# script hosts and launchers, and tools that run commands they are given
+# (parallel, hyperfine, watchexec, nodemon, systemd-run, nsenter, wsl,
+# editors and debuggers, m4). Monitor refuses each at every command position
+# the scan visits, except `NAME --version` where the Bash rule allows that
+# form (VERSION_ARGS); so does a command word that is a path outside
+# SYSTEM_DIRS (./watch.sh, ~/bin/x) or names a script file (x.sh, x.ps1,
+# x.cmd, ...). The Bash path refuses all of these for a master: none is a read.
+CODE_RUNNERS = re.compile(
+    r"python[0-9.]*|pythonw|py|pyw|pypy[0-9.]*|node|nodejs|deno|bun|tsx|ts-node|perl[0-9.]*"
+    r"|ruby[0-9.]*|irb|php[0-9.]*|lua[0-9.]*|luajit|rscript|r|osascript|tclsh[0-9.]*"
+    r"|wish[0-9.]*|expect|julia|java|jshell|groovy|kotlin|scala|swift|elixir|iex|erl"
+    r"|escript|sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|busybox|powershell|pwsh"
+    r"|source|\.|uvx|bunx|pnpx|nix-shell|cscript|wscript|mshta|rundll32|forfiles|start"
+    r"|parallel|hyperfine|watchexec|nodemon|systemd-run|nsenter|wsl|vim|vi|nvim|rvim"
+    r"|view|vimdiff|ex|ed|red|emacs|emacsclient|gdb|lldb|m4")
+_SCRIPT_FILE = re.compile(
+    r".+\.(sh|bash|zsh|ksh|fish|csh|command|py|pyw|pyz|pyc|js|mjs|cjs|ts|mts|cts|rb|pl|pm"
+    r"|php|lua|r|jl|tcl|exp|ps1|psm1|cmd|bat|vbs|vbe|jse|wsf|wsh|hta|scpt|applescript|swift"
+    r"|kts|groovy)", re.I)
+
+
+def code_runs(word: str, args: list, paths: bool = True) -> bool:
+    """The command word runs code: a listed interpreter, shell or runner, a
+    script file, or a path outside the system directories (paths=False: by
+    the program name only)."""
+    path = word.lstrip("=")
+    if not any(c in path for c in '|"?*<>'):  # characters a Windows path cannot hold
+        path = path.replace("\\", "/")
+    if paths and "/" in path and path.rsplit("/", 1)[0] not in SYSTEM_DIRS:
+        return True
+    if paths and _SCRIPT_FILE.fullmatch(path.rsplit("/", 1)[-1]):
+        return True
+    name = _cli_name(word)
+    if name == "r" and path.rsplit("/", 1)[-1] in ("r", "r.exe"):
+        return False  # R is the R interpreter; r is zsh's history builtin or a function
+    return bool(CODE_RUNNERS.fullmatch(name)) \
+        and not (len(args) == 1 and args[0] in VERSION_ARGS.get(name, ()))
+
+
+def _cli_name(word: str) -> str:
+    name = word.replace("\\", "/").rsplit("/", 1)[-1].lstrip("=").lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def _agent_package(word: str) -> bool:
+    name = re.split(r"[@=<>!~\[;]", _cli_name(word).lstrip("@"), 1)[0]
+    return name in AGENT_CLIS or any(name.startswith(c + "-") for c in AGENT_CLIS)
+
+
+def agent_cli_runs(word: str, args: list) -> bool:
+    """The command word is an agent or model CLI, or a runner of one."""
+    name = _cli_name(word)
+    if name in AGENT_CLIS:
+        return True
+    if name not in AGENT_RUNNERS:
+        return False
+    pos, i = [], 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            pos += args[i + 1:]
+            break
+        if w.startswith("-") and w != "-":
+            key, eq, val = w.partition("=")
+            if not eq and key in _RUNNER_VALUE_OPTS and i + 1 < len(args):
+                val, i = args[i + 1], i + 1
+            if key in _RUNNER_PACKAGE_OPTS and _agent_package(val):
+                return True
+        else:
+            pos.append(w)
+        i += 1
+    subs, k = AGENT_RUNNERS[name], 0
+    while k < len(pos) and pos[k] in subs:
+        k += 1
+    if subs and not k:
+        return False
+    return k < len(pos) and _agent_package(pos[k])
 MAX_RESCAN_DEPTH = 3
 MAX_NEST_DEPTH = 8
 
@@ -2689,7 +2831,57 @@ def bracket_matches(text: str) -> dict:
     return match
 
 
-def scan_lenient(text: str, depth: int = 0, body: bool = False):
+_ARRAY_OPEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=$")
+_FUNC_NAME = re.compile(r"[A-Za-z0-9_.:+@%-]+")
+_DOLLAR_NAME = re.compile(r"\$[=~^+]*(?:[A-Za-z_][A-Za-z0-9_]*|[0-9?#@*!$-])")
+_FN = "\0fn"  # a scan_lenient pseudo command: (_FN, False), (NAME, unconditional)
+_FN_RESET = "\0fn-reset"  # commands after it see no function definitions
+# A scan_lenient pseudo command: (_SET, False), (NAME=VALUE, True): a plain
+# assignment statement on its own, at the top level, not inside if, case, a
+# loop, a group or ( ), not after && || | and not followed by them or &.
+_SET = "\0set"
+_UNREAD = "\0unreadable"  # in poisoned: text the scan cannot read (the caller declines)
+# A pseudo command: (_ARR, False) then one line of an array's elements. They
+# are data, but main read them as a command. A line whose first word, after
+# any leading keywords (a=(if rm x), a=(! rm x)), is a program main checked,
+# a wrapper or an expansion is checked as main read it (see
+# array_line_main_refused and command_at's rest); a line of plain program
+# names (arr=(python3 node)) stays data. Not every command main refused is
+# refused here: the generated ones left are shell syntax errors that no shell
+# runs (a case pattern list never closed by `)`), listed in the README.
+_ARR = "\0array"
+_KW_OPEN = {"if", "case", "while", "until", "for", "select", "{"}
+_DECLARE = {(w, True) for w in ("declare", "typeset", "local", "readonly", "export")}
+_KW_CLOSE = {"fi", "esac", "done", "}"}
+
+
+class _X(str):
+    """A piece of a word that a shell expansion makes: $x, ${x}, $( ), `...`."""
+
+
+class _Quoted(str):
+    """A word whose { } * ? [ characters are all quoted or escaped: the shell
+    neither globs nor brace-expands it."""
+
+
+class _Ansi(_Quoted):
+    """A word holding $'...' text with a backslash escape: its value is not the
+    text the scan sees."""
+
+
+def is_ansi(word) -> bool:
+    return isinstance(word, _Ansi) or getattr(word, "ansi", False)
+
+
+class _Exp(str):
+    """A word holding an expansion outside single quotes. .lit is its text with
+    each expansion replaced by \\0."""
+
+
+_AT_CMD_WORDS = MONITOR_KEYWORDS | {"time"}
+
+
+def scan_lenient(text: str, depth: int = 0, body: bool = False, top: bool = False):
     """Quote-aware scan of a shell command that never raises on normal input.
 
     Returns (commands, targets, poisoned): the simple commands it finds, as
@@ -2706,72 +2898,178 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
     $'...' is ANSI-C quoted data (a backslash escapes any character).
     Unbalanced input is scanned as far as it goes; nesting deeper than
     MAX_NEST_DEPTH raises _TooDeep (the caller denies).
+
+    Words the shell expands outside single quotes come back as _Exp (with
+    .lit, each expansion replaced by NUL, and .parts); a $( ), ${ }, $[ ] or
+    backtick inside arithmetic adds "0" to the arithmetic text. The elements
+    of an array assignment name=( ... ) are data unless the array holds
+    ; | & a redirect or ( or never closes (bash then reads them as
+    commands, so they are scanned, and _UNREAD goes in poisoned: the caller
+    declines). After `case WORD in` or `;;` the single word before `)` is a
+    pattern; anything else ends pattern reading. A function definition
+    NAME() adds the pseudo command [(_FN, False), (NAME, certain)];
+    heredoc-body commands follow a [(_FN_RESET, False)] marker. With
+    top=True a plain assignment statement NAME=VALUE, unconditional at the
+    top level and ended by ; a newline or the end (not followed by | or &),
+    is followed by [(_SET, False), (NAME=VALUE, True)]. Subscripts nested
+    deeper than MAX_SUBSCRIPT_NESTING in arithmetic also put _UNREAD in
+    poisoned. A word with $'...' escapes is an _Ansi (or an _Exp with .ansi).
     """
     if depth > MAX_NEST_DEPTH:
         raise _TooDeep()
     cmds, targets, stack, heredocs, bodies, poisoned = [], [], [], [], [], set()
     fresh = {"cur": [], "buf": [], "have": False, "plain": True, "dq": False,
              "redir": None, "arith": None, "atext": [], "cond": False, "start": 0,
-             "redirected": False}
-    st = dict(fresh, cur=[], buf=[], atext=[], dq="body" if body else False)
+             "redirected": False, "pat": False, "kw": 0, "sep": True, "case": 0,
+             "palt": True, "arrbad": False, "arrcmds": [], "glob": False, "ansi": False,
+             "split": False}
+    st = dict(fresh, cur=[], buf=[], atext=[], arrcmds=[], dq="body" if body else False,
+              kwmemo=None, wsmemo=None)
     n = len(text)
     parens = paren_matches(text)
     brackets = bracket_matches(text)
 
+    def xp(piece):  # an expansion; outside double quotes its value may split
+        st["split"] = st["split"] or not st["dq"]
+        return _X(piece)
+
     def at_command_position():
-        return not st["redirected"] and all(p and w in MONITOR_KEYWORDS | {"time"}
-                                            for w, p in st["cur"])
+        # Linear: st["cur"] only grows by append until it is replaced, so the
+        # leading-keyword check resumes where it stopped for the same list.
+        if st["redirected"]:
+            return False
+        cur, memo = st["cur"], st["kwmemo"]
+        k, ok = (memo[1], memo[2]) if memo and memo[0] is cur else (0, True)
+        while ok and k < len(cur):
+            ok = cur[k][1] and cur[k][0] in _AT_CMD_WORDS
+            k += 1
+        st["kwmemo"] = (cur, k, ok)
+        return ok
+
+    def case_words():
+        """The first non-keyword words of st["cur"] (at most 4), resumed the
+        same way: `case WORD in` is three of them."""
+        cur, memo = st["cur"], st["wsmemo"]
+        k, ws = (memo[1], memo[2]) if memo and memo[0] is cur else (0, [])
+        while len(ws) < 4 and k < len(cur):
+            w, p = cur[k]
+            if not (p and w in MONITOR_KEYWORDS):
+                ws.append(w)
+            k += 1
+        st["wsmemo"] = (cur, k, ws)
+        return ws
 
     def end_word():
         if st["have"]:
             word = "".join(st["buf"])
+            if any(type(p) is _X for p in st["buf"]):
+                lit = "".join("\0" if type(p) is _X else p for p in st["buf"])
+                word = _Exp(word)
+                word.lit, word.parts = lit, [p for p in st["buf"] if type(p) is _X]
+                word.ansi, word.splits = st["ansi"], st["split"]
+            elif st["ansi"]:
+                word = _Ansi(word)
+            elif not st["plain"] and not st["glob"] and any(ch in word for ch in "{}*?["):
+                word = _Quoted(word)
             if st["redir"] == ">":
                 targets.append(word)
             elif st["redir"] is None:
-                closing = st["cond"] and st["plain"] and word == "]]"
-                if st["plain"] and word == "[[" and at_command_position():
+                plain = st["plain"]
+                if st["pat"] and plain and word == "esac" and not st["cur"]:
+                    st["pat"] = False  # no pattern: the case ends
+                elif st["pat"] and st["cur"] and not st["palt"]:
+                    st["pat"] = False  # two words in one pattern: a syntax error, scan on
+                elif st["pat"]:
+                    st["palt"] = False
+                if plain and word == "esac" and not st["pat"] and at_command_position():
+                    st["case"] = max(0, st["case"] - 1)
+                closing = st["cond"] and plain and word == "]]"
+                command_word = at_command_position()
+                if plain and word == "[[" and command_word:
                     st["cond"] = True
                 elif closing:
                     st["cond"] = False
-                st["cur"].append((word, st["plain"]))
+                if plain and command_word and not st["pat"]:
+                    st["kw"] += (word in _KW_OPEN) - (word in _KW_CLOSE)
+                st["cur"].append((word, plain))
                 if closing:  # zsh `while [[ c ]] cmd`: a command follows
                     cmds.append(st["cur"])
                     st["cur"] = []
+                elif plain and word == "in" and not st["pat"]:
+                    ws = case_words()
+                    if len(ws) == 3 and ws[0] == "case":
+                        cmds.append(st["cur"])  # case WORD in: patterns follow
+                        st["cur"], st["pat"], st["palt"] = [], True, True
+                        st["case"] += 1
             st["redir"] = None
-        st["buf"], st["have"], st["plain"] = [], False, True
+        st["buf"], st["have"], st["plain"], st["glob"], st["ansi"] = [], False, True, False, False
+        st["split"] = False
+
+    def end_stmt(after):
+        """End a command at ; a newline or the end of the text; a lone plain
+        assignment there, unconditional at the top level, gets a _SET mark."""
+        end_word()
+        mark = None
+        cur = st["cur"][1:] if st["cur"][:1] == [("export", True)] else st["cur"]
+        if top and not stack and st["kw"] == 0 and st["sep"] and not st["redirected"] \
+                and not st["pat"] and len(cur) == 1:
+            w = cur[0][0]
+            m = _ASSIGN_WORD.match(w)
+            if m and not m.group(2) and not m.group(1)[0].isdigit() \
+                    and not text[after:].lstrip(" \t\n").startswith(("|", "&")):
+                mark = [(_SET, False), (w, True)]
+        end_cmd()
+        if mark:
+            cmds.append(mark)
 
     def end_cmd():
         end_word()
-        if st["cur"] and not (st["dq"] == "body" and not stack):
+        if stack and stack[-1][0] == "array":
+            if st["cur"]:  # elements on another line: data, unless the array
+                st["arrcmds"].append(st["cur"])  # turns out not to be one (pop)
+        elif st["cur"] and not (st["dq"] == "body" and not stack):
             cmds.append(st["cur"])  # a heredoc body's own text is not a command
         st["cur"], st["redir"], st["cond"], st["redirected"] = [], None, False, False
 
     def push(kind, opened=None):
         stack.append((kind, dict(st), opened))
-        st.update(fresh, cur=[], buf=[], atext=[], start=len(cmds))
+        st.update(fresh, cur=[], buf=[], atext=[], arrcmds=[], start=len(cmds))
         if kind in ("arith", "arith-subst"):
             st["arith"] = 0
 
-    def pop():
+    def pop(closed=True):
+        array = bool(stack) and stack[-1][0] == "array"
         if st["arith"] is not None:
             atext = "".join(st["atext"])
             for m in _ARITH_ASSIGN.finditer(atext):
                 poisoned.add(m.group(1))
-            if arith_may_be_commands(atext):  # zsh then runs the text as commands
+            may = arith_may_be_commands(atext)
+            if may is None:
+                poisoned.add(_UNREAD)  # subscripts nested too deep to read
+            elif may:  # zsh then runs the text as commands
                 sub_cmds, sub_targets, sub_poisoned = scan_lenient(atext, depth + 1)
                 cmds.extend(sub_cmds)
                 targets.extend(sub_targets)
                 poisoned.update(sub_poisoned)
         end_cmd()
+        if array and (st["arrbad"] or not closed):
+            # ; | & < > or ( inside, or no closing ): a syntax error, after
+            # which bash reads the next line as commands: not read here
+            cmds.extend(st["arrcmds"])
+            poisoned.add(_UNREAD)
+        elif array:
+            cmds.extend([(_ARR, False)] + line for line in st["arrcmds"] if line)
         inner = cmds[st["start"]:]
         kind, saved, _ = stack.pop()
         st.update(saved)
-        if kind == "arith-subst":
+        if kind in ("subst", "arith-subst") and st["arith"] is not None:
+            st["atext"].append("0")  # in arithmetic its output is a number, not a command
+        elif kind == "arith-subst":
             st["buf"].append("0")  # a number
             st["have"], st["plain"] = True, False
         elif kind == "subst":
-            st["buf"].append(MKTEMP_PATH if len(inner) == 1 and is_plain_mktemp(inner[0])
-                             else "$(...)")  # opaque output of a substitution
+            st["buf"].append(xp(MKTEMP_PATH if len(inner) == 1 and is_plain_mktemp(inner[0])
+                                else "$(...)"))  # opaque output of a substitution
             st["have"], st["plain"] = True, False
 
     def backticks(i):
@@ -2785,8 +3083,8 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
         cmds.extend(sub_cmds)
         targets.extend(sub_targets)
         poisoned.update(sub_poisoned)
-        st["buf"].append(MKTEMP_PATH if len(sub_cmds) == 1 and is_plain_mktemp(sub_cmds[0])
-                         else "$(...)")
+        st["buf"].append(xp(MKTEMP_PATH if len(sub_cmds) == 1 and is_plain_mktemp(sub_cmds[0])
+                            else "$(...)"))
         st["have"], st["plain"] = True, False
         return min(j + 1, n)
 
@@ -2794,7 +3092,7 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
         """(( or $(( whose inner `(` closes right before the outer one."""
         return o2 in parens and parens.get(o1) == parens[o2] + 1
 
-    def region(i, opener, closer, start, keep):
+    def region(i, opener, closer, start, keep, mark=str):
         """$[ ], ${ } or name[ ]: scan the inside for commands, keep the text.
         None when it does not close before the enclosing $( ) or ( ) does:
         then the shell ends it there, so the caller scans the text as commands."""
@@ -2807,8 +3105,9 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
         cmds.extend(sub_cmds)
         targets.extend(sub_targets)
         poisoned.update(sub_poisoned)
-        st["buf"].append(keep(inner))
+        st["buf"].append(mark(keep(inner)))
         st["have"] = True
+        st["glob"] = st["glob"] or opener == "["  # name[...]: unquoted brackets
         return min(k + 1, n)
 
     def dollar_region(i):
@@ -2821,13 +3120,33 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
             push("subst", i + 1)
             return i + 2
         st["plain"] = False
-        r = region(i, "[", "]", i + 2, lambda inner: "0") if nx == "[" else \
-            region(i, "{", "}", i + 2, lambda inner: "${" + inner + "}")
+        r = region(i, "[", "]", i + 2, lambda inner: "0", xp) if nx == "[" else \
+            region(i, "{", "}", i + 2, lambda inner: "${" + inner + "}", xp)
         if r is None:  # unclosed: keep the $ and scan on
-            st["buf"].append("$")
+            st["buf"].append(xp("$"))
             st["have"] = True
             return i + 1
         return r
+
+    def dollar_name(i):
+        """$NAME, $1, $?, zsh $=NAME ...: an expansion; None for a lone $."""
+        m = _DOLLAR_NAME.match(text, i)
+        if not m:
+            return None
+        st["buf"].append(xp(m.group(0)))
+        st["have"] = True
+        return m.end()
+
+    def in_arith(step):
+        """Run step(); text it left in the word buffer (${x}, $[ ], `...`)
+        becomes a number in the arithmetic text."""
+        before = len(st["buf"])
+        j = step()
+        if len(st["buf"]) > before:
+            del st["buf"][before:]
+            st["have"] = bool(st["buf"])
+            st["atext"].append("0")
+        return j
 
     def heredoc_delimiter(j):
         dash = text[j:j + 1] == "-"
@@ -2876,9 +3195,9 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
         nx = text[i + 1:i + 2]
         if st["arith"] is not None:
             if c == "$" and nx in ("(", "[", "{"):
-                i = dollar_region(i)
+                i = in_arith(lambda: dollar_region(i))
             elif c == "`":
-                i = backticks(i)
+                i = in_arith(lambda: backticks(i))
             elif c == "(":
                 st["arith"] += 1
                 i += 1
@@ -2905,10 +3224,33 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
                 i = backticks(i)
             elif c == "$" and nx in ("(", "[", "{"):
                 i = dollar_region(i)
+            elif c == "$" and _DOLLAR_NAME.match(text, i):
+                i = dollar_name(i)
             else:
                 st["buf"].append(c)
                 st["have"] = True
                 i += 1
+            continue
+        if st["pat"] and c == "|":
+            end_word()  # a | b) in a case pattern: alternatives, not a pipe
+            st["palt"] = True
+            i += 1
+            continue
+        if st["pat"] and c == ")":
+            end_word()
+            if st["cur"] and not st["palt"]:
+                st["cur"] = []  # the pattern is data; commands follow
+            else:
+                end_cmd()  # an empty pattern: a syntax error; scan on
+            st["pat"] = False
+            i += 1
+            continue
+        if st["pat"] and (c in ";&<>" or (c == "\n" and (st["cur"] or st["have"]))):
+            st["pat"] = False  # not a pattern: a syntax error; scan the words as a command
+        if c in ";|&<>(" and stack and stack[-1][0] == "array" and not (c in "<>" and nx == "("):
+            st["arrbad"] = True  # not an array: a syntax error; its lines are commands
+        if st["pat"] and c == "(" and not st["have"] and not st["cur"]:
+            i += 1  # (a | b) pattern: the opening paren
             continue
         if c == "\\":
             if nx and nx != "\n":
@@ -2931,19 +3273,36 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
             j = skip_ansi_c(text, i)
             st["buf"].append(text[i + 2:j - 1])
             st["have"], st["plain"] = True, False
+            st["ansi"] = st["ansi"] or "\\" in text[i + 2:j - 1]
             i = j
         elif c == "$" and nx in ("(", "[", "{"):
             i = dollar_region(i)
+        elif c == "$" and _DOLLAR_NAME.match(text, i):
+            i = dollar_name(i)
         elif c == "(" and nx == "(" and not st["have"] and is_arith(i, i + 1):
             end_cmd()
             push("arith", i)  # (( ... )) arithmetic command
             i += 2
+        elif c == "(" and nx == ")" and st["have"] and st["plain"] and st["redir"] is None \
+                and _FUNC_NAME.fullmatch("".join(st["buf"])) \
+                and all(p and w in MONITOR_KEYWORDS | {"function"} for w, p in st["cur"]):
+            # NAME() { ...; }: a definition, not a run of NAME. Calls of NAME
+            # later in the text run the body (scanned on its own) when the
+            # definition is unconditional: at the top level, not inside if,
+            # case, a loop or a group, and not after && || or |.
+            name = "".join(st["buf"])
+            st["buf"], st["have"], st["cur"] = [], False, []
+            cmds.append([(_FN, False), (name, top and not stack and st["kw"] == 0 and st["sep"])])
+            i += 2
         elif c == "(":
+            arr = st["have"] and _ARRAY_OPEN.match("".join(st["buf"])) and (
+                at_command_position() or (st["cur"] and st["cur"][0] in _DECLARE and all(
+                    w.startswith("-") or _ASSIGN_WORD.match(w) for w, _ in st["cur"][1:])))
             end_cmd()  # f() { ...; } and ( subshell ): a command follows
-            push("sub", i)
+            push("array" if arr else "sub", i)  # name=( ... ): elements are data
             i += 1
         elif c == ")":
-            if stack and stack[-1][0] in ("subst", "sub"):
+            if stack and stack[-1][0] in ("subst", "sub", "array"):
                 pop()
             else:
                 end_cmd()  # e.g. a case pattern: a command follows
@@ -2956,6 +3315,7 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
                 r = region(i, "[", "]", i + 1, lambda inner: "[" + inner + "]")
             if r is None:
                 st["buf"].append(c)
+                st["glob"] = True
                 i += 1
             else:
                 i = r
@@ -2966,10 +3326,16 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
             end_word()
             i += 1
         elif c == "\n":
-            end_cmd()
+            end_stmt(i + 1)
+            st["sep"] = True
             i = skip_heredocs(i + 1)
+        elif c == ";" and nx in (";", "&") and st["case"] and not st["pat"]:
+            end_cmd()  # ;; ;& ;;& end a case item: a pattern follows
+            st["pat"], st["palt"], st["sep"] = True, True, True
+            i += 3 if text[i + 1:i + 3] == ";&" else 2
         elif c in ";|":
-            end_cmd()
+            end_stmt(i + 1) if c == ";" else end_cmd()
+            st["sep"] = c == ";"
             i += 1
         elif c in "<>" and st["cond"]:
             end_word()  # [[ a > b ]] compares strings
@@ -2981,6 +3347,7 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
                 i += 3 if text[i + 2:i + 3] == ">" else 2
             else:
                 end_cmd()
+                st["sep"] = nx != "&" and text[i - 1:i] != "&"
                 i += 1
         elif c == ">":
             drop_fd_number(st)
@@ -3030,11 +3397,14 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
         else:
             st["buf"].append(c)
             st["have"] = True
+            st["glob"] = st["glob"] or c in "{}*?["
             i += 1
-    end_cmd()
+    end_stmt(n)
     while stack:
-        pop()
+        pop(closed=False)
     end_cmd()  # the outer command around an unclosed $( or `
+    if bodies:
+        cmds.append([(_FN_RESET, False)])  # bodies run where they appear, not here
     for body_text in bodies:  # an unquoted heredoc body expands $( ) and backticks
         sub_cmds, sub_targets, sub_poisoned = scan_lenient(body_text, depth + 1, body=True)
         cmds += sub_cmds
@@ -3046,13 +3416,18 @@ def scan_lenient(text: str, depth: int = 0, body: bool = False):
 _SUBSCRIPT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[[^\[\]]*\]")
 
 
-def arith_may_be_commands(atext: str) -> bool:
+MAX_SUBSCRIPT_NESTING = 64
+
+
+def arith_may_be_commands(atext: str):
     """zsh parses $(( )) or (( )) holding a [ or ] that is not part of a
-    name[...] subscript as command substitution or subshells, not arithmetic."""
-    prev = None
-    while prev != atext:
+    name[...] subscript as command substitution or subshells, not arithmetic.
+    None when subscripts nest deeper than MAX_SUBSCRIPT_NESTING (not read)."""
+    for _ in range(MAX_SUBSCRIPT_NESTING):
         prev, atext = atext, _SUBSCRIPT.sub("0", atext)
-    return "[" in atext or "]" in atext
+        if prev == atext:
+            return "[" in atext or "]" in atext
+    return None
 
 
 def drop_fd_number(st):
@@ -3081,6 +3456,8 @@ def scan_assigns(cmds: list, poisoned: set) -> dict:
     """Literal values given to each NAME in the text. A name that is also set
     some other way (+=, read, arithmetic, ...) maps to None: unknown."""
     out, bad = {}, set(poisoned)
+    read_fn = any(words[0] in ((_FN, False), ("function", True))
+                  and any("read" in str(w) for w, _ in words[1:]) for words in cmds)
     for words in cmds:
         ws = [w for w, _ in words]
         if len(ws) >= 3 and words[0] == ("for", True) and ws[2] == "in":
@@ -3097,8 +3474,11 @@ def scan_assigns(cmds: list, poisoned: set) -> dict:
         if head in ("eval", "trap", "alias", "source", "."):
             bad.update(m.group(1) for m in _STRING_ASSIGN.finditer(" ".join(ws[k + 1:])))
         decl = bool(ws) and ws[0] in ("export", "local", "declare", "typeset", "readonly")
-        for w in ws[1:] if decl else ws:
+        on_read = head == "read" and type(head) is str and not read_fn  # IFS= read -r l
+        for i, w in enumerate(ws[1:] if decl else ws):
             m = _ASSIGN_WORD.match(w)
+            if m and on_read and i < k and m.group(1) == "IFS" and not m.group(2):
+                continue  # a prefix on read itself: only lasts for that read
             if not m and _ASSIGN_SUBSCRIPT.match(w):
                 bad.add(w.split("[", 1)[0])  # NAME[i]=...: an array, not followed
             elif m and m.group(2):
@@ -3112,9 +3492,11 @@ def scan_assigns(cmds: list, poisoned: set) -> dict:
     return out
 
 
-def write_target_ok(target: str, assigns: dict, dev=True) -> bool:
+def write_target_ok(target: str, assigns: dict, dev=True, rc=False) -> bool:
     """A write to /dev/null, stdout/stderr, an fd (unless dev is False), or a
-    path under /tmp."""
+    path under /tmp. rc=True (Monitor) also refuses a file curl reads as its
+    configuration before its arguments: .curlrc or _curlrc anywhere, and
+    curlrc in $CURL_HOME, $HOME or $XDG_CONFIG_HOME."""
     if "{" in _SIMPLE_BRACE_REF.sub("", target) or "}" in _SIMPLE_BRACE_REF.sub("", target):
         return False  # brace expansion or ${...} with an operator
     if _TARGET_ZSH.search(target):
@@ -3139,11 +3521,22 @@ def write_target_ok(target: str, assigns: dict, dev=True) -> bool:
         if expanded and ".." in v.split("/") or re.search(r"(^|/)\.[^/]*[*?[]", v):
             return False  # .. after an expansion; bash may expand .* to ..
         p = os.path.normpath(v)
+        if rc and curl_config_file(p):
+            return False
         if not (dev and p in ("/dev/null", "/dev/stdout", "/dev/stderr")
                 or dev and re.match(r"^/dev/fd/[0-9]+$", p)
                 or p.startswith(("/tmp/", "/private/tmp/"))):
             return False
     return True
+
+
+def curl_config_file(p: str) -> bool:
+    base = os.path.basename(p).lower()
+    if base in (".curlrc", "_curlrc"):
+        return True
+    homes = (os.environ.get(k) for k in ("CURL_HOME", "HOME", "XDG_CONFIG_HOME"))
+    return base == "curlrc" and any(h and os.path.normpath(h) == os.path.dirname(p)
+                                    for h in homes)
 
 
 def first_positionals(args: list, value_opts, count: int):
@@ -3161,10 +3554,16 @@ def first_positionals(args: list, value_opts, count: int):
 
 
 def output_ok(value: str, assigns: dict) -> bool:
-    return value == "-" or write_target_ok(value, assigns)
+    return value == "-" or write_target_ok(value, assigns, rc=True)
 
 
 def git_changes(args: list, assigns: dict, depth: int) -> bool:
+    for k, w in enumerate(args):  # options before the subcommand
+        if w == "-c" or w.startswith("--config-env") or w.startswith("--exec-path="):
+            return runs_code()  # -c core.pager=..., --config-env, --exec-path=DIR run programs
+        if not w.startswith("-") or w == "-":
+            if k == 0 or args[k - 1] not in GIT_GLOBAL_VALUE:
+                break
     pos, rest = first_positionals(args, GIT_GLOBAL_VALUE, 1)
     if not pos:
         return False
@@ -3258,11 +3657,340 @@ def kubectl_changes(args: list, assigns: dict, depth: int) -> bool:
 
 
 def sed_changes(args: list, assigns: dict, depth: int) -> bool:
-    return any(long_hit(w, {"--in-place"}) or cluster_has(w, "iI", "efl") for w in args)
+    """-i, a script file (-f), or a script with a w/W write or an e command or
+    s///e or s///w flag (GNU sed runs e as a shell command)."""
+    if any(long_hit(w, {"--in-place"}) or cluster_has(w, "iI", "efl") for w in args):
+        return True
+    scripts, i, have_e = [], 0, False
+    while i < len(args):
+        w, nxt = args[i], (args[i + 1] if i + 1 < len(args) else "")
+        if w == "--":
+            i += 1
+            break
+        if w.startswith("--"):
+            key, eq, val = w.partition("=")
+            if long_hit(key, {"--file"}):
+                return runs_code()  # the script is in a file: cannot be read here
+            if long_hit(key, {"--expression"}):
+                scripts.append(val if eq else nxt)
+                have_e = True
+            i += 1 if eq or not long_hit(key, {"--expression", "--line-length"}) else 2
+            continue
+        if len(w) > 1 and w[0] == "-":
+            for k, ch in enumerate(w[1:], 1):
+                if ch == "f":
+                    return runs_code()
+                if ch in "el":
+                    val = w[k + 1:] or nxt
+                    if ch == "e":
+                        scripts.append(val)
+                        have_e = True
+                    i += 0 if w[k + 1:] else 1
+                    break
+            i += 1
+            continue
+        break
+    if not have_e and i < len(args):
+        scripts.append(args[i])
+    for word in scripts:
+        if len(word) > MAX_PROGRAM:
+            return runs_code()  # too long to read here
+        # a ${NAME} the scan left open (a quote in an earlier heredoc body) is one expansion
+        lit = _OPEN_BRACE_REF.sub("\0", word.lit) if isinstance(word, _Exp) else None
+        if is_ansi(word) or lit is not None and not _SED_ADDRESS_SCRIPT.fullmatch(lit):
+            return runs_code()  # an expansion other than a line address of p, d or q
+        if lit is not None and not sed_address_values_ok(word, assigns):
+            return runs_code()  # a known value that is not a line number or $
+        texts = [lit.replace("\0", "0")] if lit is not None else [word]
+        for s in texts:
+            if len(s) > MAX_PROGRAM:
+                return runs_code()  # too long to read here
+            if sed_script_runs(s):
+                return True
+    return False
 
 
-def perl_changes(args: list, assigns: dict, depth: int) -> bool:
-    return any(cluster_has(w, "i", "eEIMmlx0Cd") for w in args)
+def program_texts(word, assigns: dict, strict: bool = False):
+    """The texts a sed or awk program word may be: each $NAME or ${NAME} whose
+    literal values the scan knows becomes each value, any other expansion
+    (${a:-1}, $(...), an unknown name) the number 0, so "${start},${end}p"
+    reads as 0,0p. None when the program is only expansions, none known and
+    not positional parameters, when the word holds $'...' escapes, and, with
+    strict=True (awk), when any expansion is not a known value."""
+    if is_ansi(word):
+        return None  # $'...' escapes: the program is not the text seen here
+    if not isinstance(word, _Exp):
+        return [word]
+    pieces, texts, known = word.lit.split("\0"), [word.lit.split("\0")[0]], False
+    for part, piece in zip(word.parts, pieces[1:]):
+        brace = re.match(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", piece) if part == "$" else None
+        if brace:  # a ${NAME} the scan left open (a quote in an earlier heredoc body)
+            part, piece = "${" + brace.group(1) + "}", piece[brace.end():]
+        m = _LONE_VAR.fullmatch(part)
+        values = assigns.get(m.group(1) or m.group(2)) if m else None
+        if values and len(texts) * len(values) <= 16 \
+                and not any(set(v) & set("$`") for v in values):
+            choices, known = sorted(values), True
+        elif strict:
+            return None  # an expansion whose value is not known here
+        else:
+            choices = ["0"]
+        texts = [t + c + piece for t in texts for c in choices]
+    if not known and not word.lit.replace("\0", "").strip() \
+            and not all(re.fullmatch(r"\$\{?[0-9]\}?", p) for p in word.parts):
+        return None  # a positional parameter ($2 in a function) is an argument in this text
+    return texts
+
+
+def sed_address_values_ok(word, assigns: dict) -> bool:
+    """Each expansion in a sed address script whose values the text sets
+    (n=5; sed -n "${n}p") is a line number or $ in every value. Expansions
+    the text does not set ($((n+1)), $(grep -n ...), a read value) are read as
+    numbers (README limit), as are values the text computes (end=$(grep ...))."""
+    pieces = word.lit.split("\0")
+    for part, piece in zip(word.parts, pieces[1:]):
+        brace = re.match(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", piece) if part == "$" else None
+        if brace:
+            part = "${" + brace.group(1) + "}"
+        m = _LONE_VAR.fullmatch(part)
+        values = assigns.get(m.group(1) or m.group(2)) if m else None
+        if values and not all(re.fullmatch(r"[0-9]+|\$", v) for v in values
+                              if v == "$" or not set(v) & set("$`")):
+            return False  # a literal value that is not a line number (computed ones are read as numbers)
+    return True
+
+
+# A sed script whose expansions (\0 in the word's .lit) are all line
+# addresses of p, d, q or = commands: "${n}p", "${a},${b}p", "$(grep -n x f |
+# cut -d: -f1),+20p", "$((n+1)),\$d".
+_OPEN_BRACE_REF = re.compile(r"\x00\{[A-Za-z_][A-Za-z0-9_]*\}")
+_SED_ADDR = r"(?:\x00|[0-9]+|\$)"
+_SED_ADDR2 = r"(?:\x00|[0-9]+|\$|\+(?:[0-9]+|\x00)|~(?:[0-9]+|\x00))"
+# (each space run is matched once: no two \s* meet, so a long run cannot backtrack)
+_SED_ADDRESS_ITEM = r"\s*(?:%s(?:\s*,\s*%s)?\s*)?(?:!\s*)?[pdqQ=]\s*" % (_SED_ADDR, _SED_ADDR2)
+_SED_ADDRESS_SCRIPT = re.compile(r"%s(?:;%s)*;?\s*" % (_SED_ADDRESS_ITEM, _SED_ADDRESS_ITEM))
+MAX_PROGRAM = 4096  # an awk or sed program longer than this is not read: refused
+
+
+def runs_code() -> bool:
+    """Mark the refusal as running code (MONITOR_CODE_RULE); returns True."""
+    if not _MONITOR_RUNS_CODE[0]:
+        _MONITOR_RUNS_CODE[0] = True
+    return True
+
+
+def sets_env() -> bool:
+    """Mark the refusal as setting a variable that changes which program runs
+    (MONITOR_ENV_RULE); returns True."""
+    if not _MONITOR_RUNS_CODE[0]:
+        _MONITOR_RUNS_CODE[0] = "env"
+    return True
+
+
+def sed_script_runs(s: str) -> bool:
+    """A sed script holds a w/W or e command, an s flag e or w, or text this
+    reader does not know (refused, as it cannot be read)."""
+    n, i = len(s), 0
+
+    def delimited(j, regex=True):  # s[j] is the delimiter: the index after the closing one
+        d, j = s[j:j + 1], j + 1
+        if not d or d in "\\\n":
+            return None
+        while j < n and s[j] != d:
+            if regex and s[j] == "[":  # a bracket expression may hold the delimiter
+                k = j + 1 + (s[j + 1:j + 2] == "^")
+                k += s[k:k + 1] == "]"
+                while k < n and s[k] != "]":
+                    if s[k:k + 2] in ("[:", "[.", "[="):
+                        e = s.find(s[k + 1] + "]", k + 2)
+                        k = e + 2 if e >= 0 else n
+                    else:
+                        k += 1
+                if k >= n:
+                    return None  # unterminated: sed refuses it too
+                j = k + 1
+                continue
+            j += 2 if s[j] == "\\" else 1
+        return j + 1 if j < n else None
+
+    def to_eol(j):
+        while j < n and s[j] != "\n":
+            j += 2 if s[j] == "\\" else 1
+        return j
+
+    while i < n:
+        c = s[i]
+        if c in " \t\n;{}!,0123456789$~+":
+            i += 1
+        elif c == "#":
+            i = to_eol(i)
+        elif c in "/\\":
+            j = delimited(i + (c == "\\"))
+            if j is None:
+                return runs_code()
+            i = j
+            while i < n and s[i] in "IM":
+                i += 1  # GNU address regex flags
+        elif c in "sy":
+            j = delimited(i + 1, c == "s")
+            j = j and delimited(j - 1, False)  # the replacement shares the closing delimiter
+            if j is None:
+                return runs_code()
+            k = j
+            while k < n and s[k] not in ";\n} \t":
+                if c == "s" and s[k] == "e":
+                    return runs_code()  # s///e runs the pattern space as a command
+                if c == "s" and s[k] == "w":
+                    return True  # s///w writes a file
+                k += 1
+            i = k
+        elif c in "aicrR":
+            i = to_eol(i + 1)  # text, or a file to read
+        elif c in "btT:":
+            while i < n and s[i] not in ";\n":
+                i += 1
+        elif c in "wW":
+            return True  # w/W write a file
+        elif c == "e":
+            return runs_code()  # e runs a command
+        elif c in "pPdDnNgGhHxlqQ=Fzv":
+            i += 1
+        else:
+            return runs_code()  # not read here: may run anything
+    return False
+
+
+def awk_changes(args: list, assigns: dict, depth: int) -> bool:
+    """A program from a file (-f, -E, -i, -l, -W), or one that runs a command
+    (system(), a pipe), writes a file (print > or >>) or loads code (@)."""
+    progs, i = [], 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            i += 1
+            break
+        if w.startswith("-") and w != "-":
+            key, eq, val = w.partition("=")
+            if key.startswith("--"):
+                if long_hit(key, {"--file", "--exec", "--include", "--load"}):
+                    return runs_code()
+                if long_hit(key, {"--pretty-print", "--profile", "--dump-variables"}):
+                    return True  # writes a file
+                if long_hit(key, {"--source"}):
+                    progs.append(val if eq else (args[i + 1] if i + 1 < len(args) else ""))
+                i += 1 if eq or not long_hit(key, {"--source", "--assign", "--field-separator"}) else 2
+                continue
+            if w[1] in "fEilW":
+                return runs_code()
+            if w[1] in "opd":
+                return True  # gawk --pretty-print, --profile, --dump-variables write files
+            if w[1] == "e":
+                progs.append(w[2:] or (args[i + 1] if i + 1 < len(args) else ""))
+            i += 2 if w in ("-F", "-v", "-e") else 1
+            continue
+        break
+    if not progs and i < len(args):
+        progs.append(args[i])
+    for word in progs:
+        texts = program_texts(word, assigns, strict=True)
+        if texts is None:
+            return runs_code()  # an expansion in the program whose value is not known here
+        for p in texts:
+            if len(p) > MAX_PROGRAM:
+                return runs_code()  # too long to read here
+            verdict = awk_program_changes(p)
+            if verdict:
+                return runs_code() if verdict == "code" else True
+    return False
+
+
+# system(); |& (a coprocess); a pipe into getline or from or into a string
+# command; @include, @load and @name() indirect calls.
+_AWK_RUNS = re.compile(r"\bsystem\s*\(|\|\s*&|\|\s*getline\b|\x01\s*\||\|\s*\x01|@")
+_AWK_STD_OUT = re.compile(r">>?\s*\x03")
+
+
+_AWK_REGEX_AFTER_WORD = {"print", "printf", "return", "in", "getline", "case"}
+
+
+def awk_strip(p: str):
+    """The program with each string literal as \x01 ("/dev/stdout" and
+    "/dev/stderr" as \x03), each regex literal as \x02 and comments gone, in
+    one pass. A / starts a regex unless it follows an operand (a name or
+    number other than print, printf, return, in, getline, a closing ) or ],
+    a string or a regex), where it divides. None when the reading is not sure:
+    a string or regex that does not close on its line."""
+    out, i, n, prev, word = [], 0, len(p), "", ""
+    while i < n:
+        c = p[i]
+        if c == '"':
+            j = i + 1
+            while j < n and p[j] not in '"\n':
+                j += 2 if p[j] == "\\" else 1
+            if j >= n or p[j] != '"':
+                return None  # a string that does not close on its line
+            out.append("\x03" if p[i + 1:j] in ("/dev/stdout", "/dev/stderr") else "\x01")
+            i, prev, word = j + 1, "x", ""
+            continue
+        if c == "/" and not (prev and (prev.isalnum() or prev in "_.)]$x")
+                             and word not in _AWK_REGEX_AFTER_WORD):
+            eol = p.find("\n", i)
+            eol = n if eol < 0 else eol
+            j = i + 1
+            while j < eol and p[j] != "/":
+                if p[j] == "[":  # a bracket expression may hold a /
+                    k = p.find("]", j + 2, eol)
+                    if k < 0:
+                        return None  # a bracket that does not close on its line
+                    j = k + 1
+                else:
+                    j += 2 if p[j] == "\\" else 1
+            if j >= eol:
+                return None  # a regex that does not close on its line
+            out.append("\x02")
+            i, prev, word = j + 1, "x", ""
+            continue
+        if c == "#":
+            j = p.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        out.append(c)
+        if c.isalnum() or c == "_":
+            word = word + c if word and (p[i - 1].isalnum() or p[i - 1] == "_") else c
+        elif c not in " \t":
+            word = ""
+        if c not in " \t":
+            prev = c
+        i += 1
+    return "".join(out)
+
+
+def awk_program_changes(p: str):
+    """"code" when the program runs a command or loads code, "write" when it
+    writes a file (print > or >>, other than to /dev/stdout or /dev/stderr),
+    else None. Strings, regexes and comments are data. Linear in the length."""
+    p = awk_strip(p)
+    if p is None:
+        return "code"  # not sure how to read it
+    # a print statement goes on after a line ending in , \ && or ||
+    p = re.sub(r"(,|\\|&&|\|\|)[ \t]*\n", r"\1 ", p)
+    p = _AWK_STD_OUT.sub(" ", p).replace("||", " ")
+    if _AWK_RUNS.search(p):
+        return "code"
+    if ">>" in p:
+        return "write"
+    for seg in re.split(r"[;{}\n]", p):
+        m = re.search(r"\bprintf?\b", seg)
+        if not m:
+            continue
+        rest, level = seg[m.end():], 0
+        if "|" in rest:
+            return "code"  # print ... | cmd
+        for ch in rest:  # a > outside parentheses redirects print to a file
+            level += (ch == "(") - (ch == ")")
+            if ch == ">" and level <= 0:
+                return "write"
+    return None
 
 
 def curl_changes(args: list, assigns: dict, depth: int) -> bool:
@@ -3384,52 +4112,602 @@ def tool_changes(cmd: str, args: list) -> bool:
 def rescan(text: str, assigns: dict, depth: int) -> bool:
     if depth >= MAX_RESCAN_DEPTH:
         return True  # nested too deep to follow: deny
+    if is_ansi(text):
+        return runs_code()  # $'...' escapes: the code is not the text seen here
     return monitor_changes(text, depth + 1, assigns)
 
 
+# Inline code: `sh|bash|zsh|dash|ksh -c STRING` (other flags may come first:
+# -lc, -ec, -o pipefail -c), `eval STRING`, `cmd /c STRING` and
+# `powershell|pwsh -Command STRING` get the same Monitor scan on STRING, in
+# strict mode: a command word holding a $ expansion is refused. STRING is
+# refused outright when it cannot be read as literal code: the outer shell
+# expands something in it ($x, ${x}, $( ) or backticks outside single
+# quotes), it holds a {} placeholder (xargs -I, find -exec), the shell reads
+# a start-up file first (-i, --rcfile, --init-file), for cmd a %, ^ or !
+# (expansions and escapes), for PowerShell a $, a backtick or
+# -EncodedCommand, and for cmd and PowerShell a word that names an agent CLI
+# or a launcher (start, Start-Process, iex, ...). cmd and PowerShell text is
+# scanned with each \ read as / and without the @ that hides a command's echo.
+_STRICT = "\0inline"  # an assigns key no shell variable can have
+_POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_RC_OPTS = {"--rcfile", "--init-file"}
+_WIN_LAUNCHERS = {"start", "call", "iex", "invoke-expression", "start-process", "saps",
+                  "invoke-command", "icm", "invoke-item", "ii", "start-job", "sajb"}
+_UNREADABLE = ("", "unreadable")
+_WIN_SWITCH = re.compile(r"(//|/|-)[ck]", re.I)
+
+
+def join_words(words: list) -> str:
+    """The words joined by spaces; an _Exp when any of them is one."""
+    text = " ".join(words)
+    if any(isinstance(w, _Exp) for w in words):
+        text = _Exp(text)
+        text.lit, text.parts = "", []
+    elif any(is_ansi(w) for w in words):
+        text = _Ansi(text)
+    return text
+
+
+def inline_code(name: str, args: list):
+    """(STRING, kind) when this command runs inline code, _UNREADABLE when it
+    runs code that cannot be read, None when it runs none (a script path)."""
+    if name in _POSIX_SHELLS:
+        c, i = False, 0
+        while i < len(args):
+            w = args[i]
+            if w in ("-", "--"):
+                i += 1
+                break
+            if len(w) > 1 and w[0] in "-+":
+                if w.startswith("--"):
+                    if w.split("=", 1)[0] in _SHELL_RC_OPTS:
+                        return _UNREADABLE  # reads that start-up file first
+                    i += 1
+                    continue
+                if w[0] == "-" and "i" in w[1:]:
+                    return _UNREADABLE  # interactive: reads ~/.bashrc or ~/.zshrc first
+                c = c or "c" in w[1:]
+                if "o" in w[1:] or "O" in w[1:]:
+                    if i + 1 < len(args) and args[i + 1].lower() == "interactive":
+                        return _UNREADABLE
+                    i += 1  # the option name
+                i += 1
+                continue
+            break
+        return (args[i], "sh") if c and i < len(args) else None
+    if name == "cmd":
+        for k, w in enumerate(args):
+            m = _WIN_SWITCH.match(w)
+            if m:
+                rest = ([w[m.end():]] if w[m.end():] else []) + args[k + 1:]
+                return join_words(rest), "cmd"
+        return None
+    if name in ("powershell", "pwsh"):
+        for k, w in enumerate(args):
+            key = w.lower().lstrip("-/").split(":", 1)[0]
+            if not w[:1] in "-/" or not key:
+                continue
+            if "command".startswith(key):
+                return join_words(args[k + 1:]), "ps"
+            if key in ("e", "ec") or (key.startswith("en") and "encodedcommand".startswith(key)):
+                return _UNREADABLE
+            if "file".startswith(key):
+                return None  # a script: refused as one
+        return (join_words(args), "ps") if args else None
+    return None
+
+
+def inline_unreadable(text: str, kind: str) -> bool:
+    if isinstance(text, _Exp) or is_ansi(text) or "{}" in text:
+        return True  # the outer shell or xargs/find puts text in it
+    if kind == "cmd" and any(ch in text for ch in "%^!"):
+        return True
+    if kind == "ps" and ("$" in text or "`" in text):
+        return True
+    if kind in ("cmd", "ps"):
+        words = re.split(r"[\s\"'&|;(){}<>,]+", text)
+        return any(_cli_name(w.lstrip("@")) in AGENT_CLIS
+                   or _cli_name(w.lstrip("@")) in _WIN_LAUNCHERS for w in words if w)
+    return False
+
+
+def inline_changes(text: str, kind: str, assigns: dict, depth: int) -> bool:
+    if kind == "unreadable" or inline_unreadable(text, kind):
+        return runs_code()
+    if kind in ("cmd", "ps"):
+        text = re.sub(r"(^|[\s&|;(])@+", r"\1", text.replace("\\", "/"))
+    return rescan(text, dict(assigns, **{_STRICT: set()}), depth)
+
+
+# Tools that run code through a subcommand (`uv run`, `bundle exec`, ...):
+# refused when any of their words is one of these.
+CODE_SUBCOMMANDS = {
+    "uv": {"run"}, "pipx": {"run"}, "poetry": {"run", "shell"}, "pdm": {"run"},
+    "hatch": {"run", "shell"}, "conda": {"run"}, "mamba": {"run"}, "micromamba": {"run"},
+    "pipenv": {"run", "shell"}, "pyenv": {"exec"}, "mise": {"exec", "x", "run", "r"},
+    "asdf": {"exec"}, "rbenv": {"exec"}, "bundle": {"exec"}, "bundler": {"exec"},
+    "direnv": {"exec"}, "nix": {"run", "shell", "develop"},
+}
+# Wrappers whose options the scan knows in full; any other option is refused.
+# (flags, options with a value, options whose value is inline shell code,
+# what the first word after the options is: "file" a file it writes, "lock"
+# a lock file it creates or an fd, None the command). Flags None: any other
+# -WORD is a flag (arch's -x86_64, -arm64, ...).
+STRICT_WRAPPERS = {
+    "script": ({"-a", "-d", "-e", "-F", "-k", "-p", "-q", "-r", "-f", "--append",
+                "--return", "--flush", "--force", "--quiet"},
+               {"-t", "-E", "--echo", "-I", "--log-in", "-O", "--log-out", "-B", "--log-io",
+                "-T", "--log-timing", "-m", "--logging-format", "-o", "--output-limit"},
+               {"-c", "--command"}, "file"),
+    "flock": ({"-s", "--shared", "-x", "-e", "--exclusive", "-u", "--unlock", "-n", "--nb",
+               "--nonblock", "-o", "--close", "-F", "--no-fork", "--verbose", "--fcntl"},
+              {"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
+              {"-c", "--command"}, "lock"),
+    "setsid": ({"-c", "--ctty", "-f", "--fork", "-w", "--wait"}, set(), set(), None),
+    "unbuffer": ({"-p"}, set(), set(), None),
+    "entr": ({"-a", "-c", "-d", "-n", "-p", "-r", "-s", "-z"}, set(), set(), None),
+    "arch": (None, {"-arch", "-d", "-e"}, set(), None),
+    "xcrun": (None, {"-sdk", "--sdk", "-toolchain", "--toolchain"}, set(), None),
+    # doas -s (a shell), chpst -e (variables from files) and -/ (chroot),
+    # strace/ltrace -o (a file, or |command), -E, -F, -l: not known, refused
+    "doas": ({"-n", "-L"}, {"-u", "-C"}, set(), None),
+    "chpst": ({"-v", "-P", "-0", "-1", "-2"},
+              {"-u", "-U", "-b", "-n", "-l", "-L", "-m", "-d", "-o", "-p", "-f", "-c"},
+              set(), None),
+    "sandbox-exec": (set(), {"-f", "-n", "-p", "-D"}, set(), None),
+    "strace": ({"-c", "-C", "-d", "-D", "-f", "-ff", "-F", "-h", "-i", "-k", "-q", "-qq", "-r",
+                "-t", "-tt", "-ttt", "-T", "-v", "-V", "-x", "-xx", "-y", "-yy", "-z", "-Z",
+                "-w", "-n", "-Y"},
+               {"-e", "-p", "-s", "-u", "-a", "-b", "-I", "-O", "-P", "-S", "-X", "-U"},
+               set(), None),
+    "ltrace": ({"-b", "-c", "-C", "-f", "-h", "-i", "-r", "-S", "-t", "-tt", "-ttt", "-T",
+                "-V", "-L"},
+               {"-a", "-A", "-D", "-e", "-n", "-p", "-s", "-u", "-x", "-w"}, set(), None),
+}
+# GNU coreutils names (Homebrew's g prefix) of MONITOR_WRAPPERS.
+_GNU_WRAPPERS = {"genv": "env", "gnice": "nice", "gnohup": "nohup", "gstdbuf": "stdbuf",
+                 "gtimeout": "timeout", "gxargs": "xargs"}
+# Programs whose subcommand runs the command after it: (subcommand, flags,
+# options with a value, operands before the command, "--" required). With
+# "--" required, the command is what follows "--" and an option whose name
+# holds file, command, cmd, shell or exec is refused; otherwise any option
+# not listed is refused. No command after them: they start a shell, refused.
+SUB_WRAPPERS = {
+    "limactl": ("shell", {"--debug", "--tty", "--reconnect", "--start", "--preserve-env"},
+                {"--workdir", "--log-level"}, 1, False),
+    "aws-vault": ("exec", {"-n", "--no-session", "-j", "--json", "--lazy", "--stdout",
+                           "--debug", "--ec2-server", "--ecs-server", "-s", "--server"},
+                  {"-d", "--duration", "--region", "-t", "--mfa-token", "--prompt",
+                   "--backend", "--keychain", "--pass-prefix", "--file-dir"}, 1, False),
+    "op": ("run", None, None, 0, True),
+    "doppler": ("run", None, None, 0, True),
+    "infisical": ("run", None, None, 0, True),
+}
+_SUB_WRAPPER_RUNS = re.compile(r"file|command|cmd|shell|exec", re.I)
+_SOPS_EXEC = ({"--background", "--no-fifo", "--pristine", "--same-process"},
+              {"--user", "--input-type", "--output-type", "--filename"})
+
+
+def sub_wrapper(name: str, words: list, i: int, assigns: dict, depth: int):
+    """For a SUB_WRAPPERS, su or sops word at i: -1 when this use runs no
+    command (not the subcommand), True to refuse, None when it runs only
+    inline code that passed, else the index of the command it runs."""
+    if name in SUB_WRAPPERS:
+        sub = SUB_WRAPPERS[name][0]
+        if i + 1 >= len(words) or words[i + 1][0] != sub:
+            if i + 1 < len(words) and words[i + 1][0].startswith("-") \
+                    and any(w == sub for w, _ in words[i + 2:]):
+                return runs_code()  # global options before the subcommand: not read here
+            return -1
+    rest = [w for w, _ in words[i + 1:]] if name in ("su", "sops") else []
+    if name == "su":
+        if any(w in ("-", "-l", "--login", "-s") or w.startswith(("--shell", "-s"))
+               and not w.startswith("--session") for w in rest):
+            return runs_code()  # a login shell's start-up files, or a chosen shell
+        codes = [rest[k + 1] if k + 1 < len(rest) else "" for k, w in enumerate(rest)
+                 if w in ("-c", "--command", "--session-command")]
+        codes += [w.split("=", 1)[1] for w in rest if w.startswith(("--command=",
+                                                                     "--session-command="))]
+        codes += [w[2:] for w in rest if w.startswith("-c") and len(w) > 2]
+        if not codes:
+            return runs_code()  # su alone starts the user's shell
+        return True if any(inline_changes(c, "sh", assigns, depth) for c in codes) else None
+    if name == "sops":
+        if not rest or rest[0] not in ("exec-env", "exec-file"):
+            return runs_code() if any(w in ("exec-env", "exec-file") for w in rest) else -1
+        flags, values = _SOPS_EXEC
+        j, ops = 1, []
+        while j < len(rest):
+            w = rest[j]
+            key = w.split("=", 1)[0]
+            if w.startswith("-") and not ops:
+                if key in values and "=" not in w:
+                    j += 2
+                    continue
+                if key not in flags and key not in values:
+                    return runs_code()
+            else:
+                ops.append(w)
+            j += 1
+        if len(ops) < 2:
+            return runs_code()
+        return True if any(inline_changes(c, "sh", assigns, depth) for c in ops[1:]) else None
+    sub, flags, values, operands, dd = SUB_WRAPPERS[name]
+    j = i + 2
+    if dd:
+        while j < len(words) and words[j][0] != "--":
+            if words[j][0].startswith("-") and _SUB_WRAPPER_RUNS.search(words[j][0]):
+                return runs_code()  # an option that runs a command or reads a file
+            j += 1
+        j += 1
+    else:
+        while j < len(words):
+            w = words[j][0]
+            if w == "--":
+                # options end; a profile or instance still due comes next,
+                # whatever it looks like, and the command after it
+                j += 1 + operands
+                if operands and j < len(words) and words[j][0] == "--":
+                    j += 1  # limactl shell -- NAME -- CMD
+                break
+            if not w.startswith("-") or w == "-":
+                if operands == 0:
+                    break
+                operands -= 1
+                j += 1
+                if operands == 0 and j < len(words) and words[j][0] == "--":
+                    j += 1
+                if operands == 0:
+                    break
+                continue
+            key = w.split("=", 1)[0]
+            if key in values and "=" not in w:
+                j += 2
+            elif key in flags or key in values:
+                j += 1
+            else:
+                return runs_code()  # an option this scan does not know
+    if j >= len(words):
+        return runs_code()  # no command: it starts a shell
+    return j
+_SCRIPT_LOGS = {"-I", "--log-in", "-O", "--log-out", "-B", "--log-io", "-T", "--log-timing"}
+
+
+def strict_wrapper(name: str, words: list, i: int, assigns: dict, depth: int):
+    """For a STRICT_WRAPPERS word at i: True to refuse, None when it runs no
+    command (or only inline code that passed), else the index of the command."""
+    flags, values, inline_opts, first = STRICT_WRAPPERS[name]
+    j, inline, seen = i + 1, None, set()
+    while j < len(words):
+        w = words[j][0]
+        if w == "--":
+            j += 1
+            break
+        if not w.startswith("-") or w == "-":
+            break
+        if w.startswith("--"):
+            opts = [w.split("=", 1)]
+        elif w in (flags or set()) | values | inline_opts or len(w) == 2 or flags is None:
+            opts = [[w]]
+        else:  # a cluster such as -qa or -xn
+            opts = [["-" + ch] for ch in w[1:]]
+        for k, opt in enumerate(opts):
+            key = opt[0]
+            if key in values or key in inline_opts:
+                if len(opt) == 2:
+                    val = opt[1]
+                elif len(opts) > 1 and k + 1 < len(opts):
+                    val = w[k + 2:]  # -tVALUE in a cluster: the rest of the word
+                else:
+                    j += 1
+                    val = words[j][0] if j < len(words) else ""
+                if key in inline_opts:
+                    inline = val
+                elif key in _SCRIPT_LOGS and not write_target_ok(val, assigns, rc=True):
+                    return True  # a log file outside /tmp
+                break
+            if flags is not None and key not in flags:
+                return runs_code()  # an option this scan does not know
+            seen.add(key)
+        j += 1
+    if first and j < len(words):
+        target = words[j][0]
+        if not (first == "lock" and target.isdigit()) \
+                and not write_target_ok(target, assigns, rc=True):
+            return True  # the file it writes or creates is outside /tmp
+        j += 1
+        if j < len(words) and words[j][0] in inline_opts:  # flock FILE -c COMMAND
+            inline = words[j + 1][0] if j + 1 < len(words) else ""
+            j = len(words)
+    if name == "entr" and "-s" in seen and j < len(words):
+        inline = words[j][0]  # entr -s runs its utility as a shell command
+    if inline is not None:
+        return inline_changes(inline, "sh", assigns, depth) or None
+    if j >= len(words):
+        return runs_code() if name == "script" else None  # script alone starts a shell
+    return j
+
+
+def sqlite_changes(args: list, assigns: dict, depth: int) -> bool:
+    """sqlite3 dot commands and functions that run programs, load code or
+    write files, an -init file, or SQL from stdin (no SQL argument)."""
+    text = "\n".join(args)
+    if re.search(r"(?m)^\s*\.(shell|system|load|output|once|excel|save|backup|restore|import"
+                 r"|read|open|cd|log|trace)\b", text) \
+            or re.search(r"\b(load_extension|writefile|edit)\s*\(", text) or "-init" in args:
+        return runs_code()
+    value = {"-cmd", "-separator", "-newline", "-nullvalue", "-vfs", "-mmap", "-lookaside",
+             "-pagecache", "-heap", "-maxsize", "-escape"}
+    pos, _ = first_positionals(args, value, 2)
+    if len(pos) < 2 and not any(a in ("-version", "--version", "-help", "--help") for a in args):
+        return runs_code()  # SQL and dot commands come from stdin
+    return False
+
+
+_TMUX_RUNS = {"new", "new-session", "new-window", "neww", "split-window", "splitw",
+              "run-shell", "run", "send-keys", "send", "respawn-pane", "respawnp",
+              "respawn-window", "respawnw", "display-popup", "popup", "pipe-pane", "pipep",
+              "if-shell", "if", "source-file", "source"}
+
+
+def tmux_changes(args: list, assigns: dict, depth: int) -> bool:
+    if any(a in _TMUX_RUNS or a in ("-c", "-f") for a in args):
+        return runs_code()  # starts or sends a command, or reads a config file
+    return False
+
+
+def screen_changes(args: list, assigns: dict, depth: int) -> bool:
+    if args and all(a in ("-ls", "-list", "-v", "-version", "--version") for a in args):
+        return False
+    return runs_code()  # screen -dm CMD, -X, a new session: runs a command
+
+
+def declares_danger(args: list, assigns: dict, depth: int) -> bool:
+    return any(danger_env(w) for w in args) and sets_env()
+
+
+def hash_changes(args: list, assigns: dict, depth: int) -> bool:
+    """hash -p PATH NAME and zsh hash NAME=PATH set which program a name runs."""
+    return any(a.startswith("-") and "p" in a[1:] or "=" in a for a in args) and runs_code()
+
+
+def enable_changes(args: list, assigns: dict, depth: int) -> bool:
+    """enable -f FILE NAME loads a builtin from a shared library."""
+    return any(a.startswith("-") and "f" in a[1:] for a in args) and runs_code()
+
+
+# Variables that make a later shell or program run other code: start-up files
+# (BASH_ENV, ENV, ZDOTDIR), PS4 under -x, exported functions, the program
+# search path, the homes curl reads its configuration from, the loader's
+# preload and library paths, interpreter start-up options and paths, and the
+# programs git, pagers, editors, browsers and diff tools start (any *PAGER,
+# *EDITOR, *ASKPASS, *BROWSER, *EXTERNAL_DIFF, *_COMMAND), less's options and
+# input filters, git configuration given in the environment (GIT_CONFIG_COUNT/
+# KEY_n/VALUE_n, GIT_CONFIG_PARAMETERS, the other GIT_CONFIG_* files) and a
+# repository chosen by GIT_DIR. Only assignments written
+# in the command text count: values the session inherits are not read here.
+_DANGER_ENV = re.compile(r"(BASH_ENV|ENV|ZDOTDIR|PS4|BASH_FUNC_[^=]*|PATH|path|CURL_HOME"
+                         r"|HOME|XDG_CONFIG_HOME|LD_PRELOAD|LD_LIBRARY_PATH"
+                         r"|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH"
+                         r"|PYTHONSTARTUP|PERL5OPT|PERL5LIB|RUBYOPT|GIT_SSH_COMMAND|GIT_SSH"
+                         r"|[A-Za-z0-9_]*(?:PAGER|EDITOR|ASKPASS|BROWSER|EXTERNAL_DIFF|_COMMAND)"
+                         r"|VISUAL|LESS|MANOPT|GIT_DIR"
+                         r"|GIT_CONFIG[A-Za-z0-9_]*|GIT_EXEC_PATH|LESSOPEN|LESSCLOSE)\+?=")
+
+def danger_env(w: str) -> bool:
+    """NAME=VALUE that changes which program runs (_DANGER_ENV); a pager set
+    to nothing or to cat (GH_PAGER= , PAGER=cat) runs no other program, and
+    GIT_CONFIG_NOSYSTEM only drops a file."""
+    if not _DANGER_ENV.match(w):
+        return False
+    name, _, value = w.partition("=")
+    if name == "GIT_CONFIG_NOSYSTEM":
+        return False  # only stops git reading the system file
+    return not (name.endswith("PAGER") and value in ("", "cat"))
+
+
 MONITOR_SPECIAL = {"git": git_changes, "gh": gh_changes, "kubectl": kubectl_changes,
-                   "sed": sed_changes, "gsed": sed_changes, "perl": perl_changes,
+                   "sed": sed_changes, "gsed": sed_changes,
                    "curl": curl_changes, "wget": wget_changes, "find": find_changes,
-                   "kill": kill_changes,
-                   "eval": lambda a, s, d: rescan(" ".join(a), s, d),
+                   "kill": kill_changes, "awk": awk_changes, "gawk": awk_changes,
+                   "mawk": awk_changes, "nawk": awk_changes,
+                   "sqlite3": sqlite_changes, "tmux": tmux_changes, "screen": screen_changes,
+                   "export": declares_danger, "declare": declares_danger,
+                   "typeset": declares_danger, "local": declares_danger,
+                   "readonly": declares_danger, "hash": hash_changes, "enable": enable_changes,
+                   "eval": lambda a, s, d: inline_changes(join_words(a), "sh", s, d),
                    "alias": lambda a, s, d: any(rescan(w.split("=", 1)[1], s, d)
                                                 for w in a if "=" in w),
                    "trap": lambda a, s, d: bool(a) and a[0] != "-" and rescan(a[0], s, d)}
+_LONE_VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_SETS = "\0sets"  # assigns key: plain assignment statements seen so far
+_TEXT = "\0text"  # assigns key: the text being scanned
+_NAMED = "\0named"  # assigns key: how the text names each word (see below)
+_SETTERS = "\0setters"  # assigns key: the text runs a builtin that sets a named variable
+_VALUE_CACHE = "\0values"  # assigns key: set_value_words per name
+# Read programs the Monitor rule knows a variable's value may start with
+# (KC="kubectl --kubeconfig $HOME/.kube/x"; $KC get pods).
+VALUE_PROGRAMS = {"kubectl", "gh", "git", "docker", "argocd", "curl", "aws", "jq", "yq",
+                  "helm", "doctl", "stern", "flux", "tail", "head", "cat", "grep", "egrep",
+                  "fgrep", "rg", "ls", "ps", "date", "wc", "sort", "uniq", "cut", "tr",
+                  "echo", "du", "df", "stat", "pgrep", "lsof", "dig", "host", "nslookup",
+                  "ping", "uptime", "vm_stat", "log", "journalctl", "tailscale"}
+# Variables the shell itself sets (a command's last word, read, getopts,
+# select, [[ =~ ]], mapfile, coproc, cd, zsh's own): never read as a value.
+_SHELL_SET = {"_", "REPLY", "reply", "OPTARG", "OPTIND", "MATCH", "MBEGIN", "MEND", "match",
+              "mbegin", "mend", "MAPFILE", "COPROC", "FUNCNAME", "PWD", "OLDPWD", "IFS",
+              "LINENO", "SECONDS", "RANDOM", "SRANDOM", "HISTCMD", "PIPESTATUS", "pipestatus",
+              "status", "argv", "ERRNO", "funcstack", "EPOCHSECONDS", "EPOCHREALTIME"}
+_SHELL_SET_PREFIX = ("BASH_", "ZSH_", "COMP_", "READLINE_")
+# Builtins that set or unset a variable named in a word, or run text in this
+# shell: where one is the command word (after quotes and backslashes are
+# removed), $NAME is not read by its value when the builtin may set NAME.
+# NAME_ARG_SETTERS name it in an argument: they count for the names they
+# give, or for every name when one of them cannot be read literally.
+# printf/print count only with -v, wait only with -p, set only with -A, --
+# or a non-option argument. The rest count for every name. The
+# `export NAME=VALUE` statement that sets the variable is not counted.
+NAME_SETTERS = {"read", "printf", "print", "declare", "typeset", "local", "readonly",
+                "export", "unset", "getopts", "mapfile", "readarray", "vared", "zparseopts",
+                "set", "integer", "float", "eval", "source", "alias", "let",
+                "wait", "sysread", "zstat", "compgen", "zstyle", "zformat", "strftime",
+                "zregexparse", "pcre_match", "regexp-replace", "zsocket", "ztcp", "getln",
+                "zle", "fc", "coproc", "select", "unhash", "enable", "emulate", "zmodload"}
+NAME_ARG_SETTERS = {"read", "declare", "typeset", "local", "readonly", "export", "unset",
+                    "getopts", "mapfile", "readarray", "integer", "float", "vared"}
+# Options of those that take a value which is not a name.
+_SETTER_VALUE_OPTS = {"read": set("dinNptu"), "mapfile": set("dnOsuCc"),
+                      "readarray": set("dnOsuCc")}
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_COMPUTED = ("computed",)  # setter_names: a name argument not read literally
+_ANY_NAME = ("any",)  # setter_names: a nameref, which may set any variable
+_ANY_VALUE = "\0value"  # in setter_names' set: a quoted option value, read -t "$T"
+_SUBSCRIPT_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[")
+# `.` sources a file only as a command word, after these at most.
+_DOT_PREFIXES = {"command", "builtin", "exec", "noglob", "nocorrect", "-", "time"}
+MAX_VALUE_WORDS = 32
+MAX_VALUE_CHARS = 512
+# A parameter expansion that assigns or names a variable indirectly:
+# ${K=x}, ${K:=x}, ${K::=x}, ${(P)N}, ${!N}.
+_INDIRECT = re.compile(r"\$\{[^{}]*?(?:=|\()|\$\{!")
+_IFS_SET = re.compile(r"(?<![A-Za-z0-9_$])IFS(?:\[[^]]*\])?\+?=(?!\S*[ \t]+read\b)|\b(?:for|select)\s+IFS\b")
+_BRACED_NAME = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_VALUE_EXP = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
 
 
-_EXPANSION = re.compile(r"\$\{[^{}]*\}|\$\(\.\.\.\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9?#@*!$-]|\$")
+def value_word(x: str):
+    """A word of a variable's value as the shell gives it to the program: a
+    $NAME or ${NAME} in it is an expansion, as the checkers see one."""
+    if "$" not in x:
+        return x
+    w = _Exp(x)
+    w.parts = [_X(m.group(0)) for m in _VALUE_EXP.finditer(x)]
+    w.lit = _VALUE_EXP.sub("\0", x)
+    w.ansi = False
+    return w
 
 
-def strip_expansions(word: str) -> str:
-    """The literal text of a word once its $ expansions are taken out."""
-    prev = None
-    while prev != word:
-        prev, word = word, _EXPANSION.sub("", word)
-    return word
+def set_value_words(word, assigns: dict):
+    """A command word that is one variable ($K, ${K}, "$K") stands for its
+    value, split into words, only when all of these hold: K is set exactly
+    once in the text, by a plain assignment statement at the top level, not
+    in a condition or loop, before this command (_SET); the text names K
+    nowhere else than that assignment and $K or ${K} (no read, for, select,
+    unset, declare -n, ${K=}, K+=, K[...], a prefix assignment); K is not a
+    variable the shell sets itself; no builtin that sets a named variable
+    (NAME_SETTERS) and no indirect or assigning expansion appears in the
+    text; IFS is not set; the value has at most MAX_VALUE_WORDS words and
+    MAX_VALUE_CHARS characters, no $( ) or backtick, no glob or brace
+    character, and its first word is one of VALUE_PROGRAMS. None otherwise.
+    The caller also judges the words after $K as a command (K empty)."""
+    if not isinstance(word, _Exp) or word.lit != "\0" or _STRICT in assigns \
+            or "IFS" in assigns:
+        return None
+    m = _LONE_VAR.fullmatch(word.parts[0]) if len(word.parts) == 1 else None
+    name = m and (m.group(1) or m.group(2))
+    if not name or name in _SHELL_SET or name.startswith(_SHELL_SET_PREFIX):
+        return None
+    setters = assigns.get(_SETTERS) or (True, ())
+    if setters[0] or name in setters[1]:
+        return None  # a builtin command may set it
+    value = assigns.get(_SETS, {}).get(name)
+    if not value:
+        return None
+    cache = assigns.setdefault(_VALUE_CACHE, {})
+    key = (name, value)
+    if key not in cache:
+        cache[key] = value_ok(name, value, assigns)
+    return [value_word(x) for x in value.split()] if cache[key] else None
 
 
-def monitor_cmd_changes(words: list, assigns: dict, depth: int = 0) -> bool:
-    """True if this simple command (list of (word, plain)) clearly changes things.
+def value_ok(name: str, value: str, assigns: dict) -> bool:
+    ws = value.split()
+    bare = _BRACED_NAME.sub("", value)  # ${NAME} is $NAME; ${NAME:-x}, ${!N} keep a brace
+    if not ws or len(ws) > MAX_VALUE_WORDS or len(value) > MAX_VALUE_CHARS \
+            or "$(" in value or "`" in value or any(ch in bare for ch in "*?[]{}\\"):
+        return False
+    if ws[0] not in VALUE_PROGRAMS:
+        return False
+    if "$" in value and ("$" in _LONE_VAR.sub("", value) or not all(
+            inner_value_ok(m.group(1) or m.group(2), assigns) for m in _LONE_VAR.finditer(value))):
+        return False  # $1, $*, $?: not a plain name
+    text = assigns.get(_TEXT, "")
+    if "${" in text and _INDIRECT.search(text):
+        return False
+    return named_only_as_set_and_use(name, assigns)
 
-    A command word holding a $ expansion is read two ways: as its literal text
-    (`${x:1}mkdir` runs mkdir) and as vanishing (`$(f) rm x` runs rm)."""
-    starts, seen = [(0, 0)], set()
+
+def inner_value_ok(name: str, assigns: dict, inherited: bool = True) -> bool:
+    """A $NAME inside a variable's value: NAME is not set in the text (an
+    inherited value such as $HOME), or is set once, before, to a literal
+    with no whitespace, glob or expansion (NS=prod)."""
+    named_only_as_set_and_use(name, assigns)  # fills the table
+    sets, bad = assigns[_NAMED].get(name, (0, False))
+    if bad or name in _SHELL_SET or name.startswith(_SHELL_SET_PREFIX):
+        return False
+    if sets == 0:
+        return name not in assigns.get(_SETS, {})
+    v = assigns.get(_SETS, {}).get(name)
+    if inherited and isinstance(v, str) and "$" in v:  # KC=$HOME/.kube/x: one more level
+        v = _LONE_VAR.sub(lambda m: "" if inner_value_ok(m.group(1) or m.group(2), assigns,
+                                                         False) else "$", v) or "x"
+    return sets == 1 and bool(v) and isinstance(v, str) and not any(
+        ch in v for ch in " \t\n*?[]{}$`\\'\"\0")
+
+
+def named_only_as_set_and_use(name: str, assigns: dict) -> bool:
+    """The text names NAME only as $NAME, ${NAME} and one NAME=. One pass over
+    the text for every name, kept in assigns."""
+    table = assigns.get(_NAMED)
+    if table is None:
+        text, table = assigns.get(_TEXT, ""), {}
+        for m in re.finditer(r"[A-Za-z0-9_]+", text):
+            a, b = m.start(), m.end()
+            sets, bad = table.get(m.group(0), (0, False))
+            if text[a - 1:a] == "$" or (text[a - 2:a] == "${" and text[b:b + 1] == "}"):
+                pass  # $K or ${K}
+            elif text[a - 1:a] == "-" and text[a - 2:a - 1] in ("", " ", "\t", "\n", "'", '"') \
+                    and b - a == 1:
+                pass  # an option letter: gh -R
+            elif text[b:b + 1] == "=":
+                sets += 1
+            else:
+                bad = True
+            table[m.group(0)] = (sets, bad)
+        assigns[_NAMED] = table
+    sets, bad = table.get(name, (0, True))
+    return sets == 1 and not bad
+
+
+def monitor_cmd_changes(words: list, assigns: dict, depth: int = 0, rest: bool = False) -> bool:
+    """True if this simple command (list of (word, plain)) clearly changes
+    things or runs code. rest: read its first word as main did (_ARR)."""
+    starts, seen = [(0, 0, rest)], set()
     while starts:
-        i, nest = starts.pop()
-        if i in seen:
+        i, nest, rest = starts.pop()
+        if (i, rest) in seen:
             continue
-        seen.add(i)
-        if command_at(words, i, nest, assigns, depth, starts):
+        seen.add((i, rest))
+        if command_at(words, i, nest, assigns, depth, starts, rest):
             return True
     return False
 
 
-def command_at(words, i, nest, assigns, depth, starts) -> bool:
+def command_at(words, i, nest, assigns, depth, starts, rest=False) -> bool:
+    """rest: the words after a $K command word, read as main read them when K
+    is empty: their first word is not refused for being a path, a script
+    name, a glob or an expansion (main allowed those); every other check
+    applies."""
+    replace = set()  # xargs -I/-J/--replace strings: input text goes into the command
+    first = rest
     while True:
         while i < len(words):
             w, plain = words[i]
             if _ASSIGN_WORD.match(w) or _ASSIGN_SUBSCRIPT.match(w) \
                     or (plain and w in MONITOR_KEYWORDS):
+                if danger_env(w):
+                    return sets_env()
                 i += 1
             elif plain and w == "function":
                 i += 2  # function NAME { ... }
@@ -3438,15 +4716,53 @@ def command_at(words, i, nest, assigns, depth, starts) -> bool:
         if i >= len(words):
             return False
         word = words[i][0]
-        if "$" in word:
-            starts.append((i + 1, nest))  # the expansion may be empty
-            word = strip_expansions(word)
-            if not word:
+        if is_ansi(word):
+            return runs_code()  # $'...' escapes: the program is not the text seen here
+        if "$" in word and first:
+            starts.append((i + 1, nest, True))  # main's reading: the expansion may be empty
+            if isinstance(word, _Exp) and not word.lit.replace("\0", "").strip():
                 return False
+            return runs_code()  # part expansion, part text: the program is not known here
+        if "$" in word:
+            # The words after it are judged as a command (the variable may be
+            # empty, as main reads it), and the variable by its value: both
+            # must pass.
+            starts.append((i + 1, nest, True))
+            value = set_value_words(word, assigns)
+            if value is None:
+                return runs_code()  # an expansion names the program: it can run anything
+            # checked once as the command it stands for; its first word is a
+            # read program, so this does not come back here
+            words, i = [(x, "$" not in x) for x in value] + words[i + 1:], 0
+            continue
+        if any(ch in word for ch in "{}*?[") and word not in ("[", "[[") \
+                and not isinstance(word, _Quoted) and not first:
+            return runs_code()  # a brace or glob pattern: the program is not known here
+        if word == "{}" or any(r in word for r in replace):
+            return runs_code()  # find -exec '{}', xargs -I % %: the input names the program
         name = word.rsplit("/", 1)[-1].lstrip("=").lower()  # zsh =cmd is cmd's path
+        name = _GNU_WRAPPERS.get(name, name)
+        if name in SUB_WRAPPERS or name in ("su", "sops"):
+            r = sub_wrapper(name, words, i, assigns, depth)
+            if r != -1:
+                nest += 1
+                first = False
+                if r is True or r is None:
+                    return bool(r)
+                i = r
+                continue
+        if name in STRICT_WRAPPERS:
+            nest += 1
+            first = False
+            r = strict_wrapper(name, words, i, assigns, depth)
+            if r is True or r is None:
+                return bool(r)
+            i = r
+            continue
         if name not in MONITOR_WRAPPERS:
             break
         nest += 1
+        first = False
         if nest > MAX_WRAPPER_NESTING:
             return True  # wrappers nested this deep: deny
         opts, j = MONITOR_WRAPPERS[name], i + 1
@@ -3454,13 +4770,23 @@ def command_at(words, i, nest, assigns, depth, starts) -> bool:
             return False  # only looks a name up
         while j < len(words):
             w = words[j][0]
-            if name == "env" and _ASSIGN_WORD.match(w):
+            if name == "env" and (_ASSIGN_WORD.match(w) or "=" in w[1:] and w[0] != "-"):
+                if danger_env(w):  # env takes any NAME=VALUE, BASH_FUNC_x%%= too
+                    return sets_env()
                 j += 1
             elif w == "--":
                 j += 1
                 break
             elif w.startswith("-") and w != "-":
+                if name == "xargs" and (w[:2] in ("-I", "-i", "-J") or w.startswith("--replace")):
+                    val = w.split("=", 1)[1] if "=" in w else w[2:] if w[:2] != "--" else ""
+                    if not val and w[:2] in ("-I", "-J"):
+                        val = words[j + 1][0] if j + 1 < len(words) else ""
+                    replace.add(val or "{}")
                 if name == "env" and (w in ("-S", "--split-string") or w.startswith(("--split-string=", "-S"))):
+                    if is_ansi(w) or (w in ("-S", "--split-string") and j + 1 < len(words)
+                                      and is_ansi(words[j + 1][0])):
+                        return runs_code()  # $'...' escapes: not the text seen here
                     val = w.split("=", 1)[1] if "=" in w else (
                         w[2:] if len(w) > 2 and not w.startswith("--") else
                         (words[j + 1][0] if j + 1 < len(words) else ""))
@@ -3475,21 +4801,30 @@ def command_at(words, i, nest, assigns, depth, starts) -> bool:
             j += 1  # the duration
         i = j
     args = [w for w, _ in words[i + 1:]]
+    # A function of the same name may be defined in the text; the name is
+    # checked as the program all the same (the body is scanned on its own).
+    inline = inline_code(_cli_name(word), args)
+    if agent_cli_runs(word, args) or (inline is None and code_runs(word, args, paths=not first)) \
+            or (name in CODE_SUBCOMMANDS and any(a in CODE_SUBCOMMANDS[name] for a in args)) \
+            or (inline is not None and replace):
+        return runs_code()  # an agent CLI, an interpreter, a script, xargs into code
+    if inline is not None:
+        return inline_changes(inline[0], inline[1], assigns, depth)
     if name == "watch":
         rest, k = args, 0
         while k < len(rest) and rest[k].startswith("-"):
             k += 2 if rest[k] in ("-n", "--interval", "-q", "--equexit") else 1
-        return rescan(" ".join(rest[k:]), assigns, depth)
+        return rescan(join_words(rest[k:]), assigns, depth)
     if name in MONITOR_SPECIAL:
         return bool(MONITOR_SPECIAL[name](args, assigns, depth))
     if name in TMP_OPERAND_CMDS:
-        return not tmp_operands_only(name, args, assigns)
+        return not tmp_operands_only(name, args, assigns, rc=True)
     if name in MONITOR_READ_SUBS:
         return tool_changes(name, args)
     return name in MONITOR_CHANGING
 
 
-def tmp_operands_only(cmd: str, args: list, assigns: dict) -> bool:
+def tmp_operands_only(cmd: str, args: list, assigns: dict, rc=False) -> bool:
     """rm, mv, cp, touch, mkdir whose every path operand is under /tmp."""
     opts, operands, i, ended = TMP_OPERAND_CMDS[cmd], [], 0, False
     while i < len(args):
@@ -3510,23 +4845,385 @@ def tmp_operands_only(cmd: str, args: list, assigns: dict) -> bool:
         i += 1
     if cmd != "mkdir" and any(o.endswith(("/", "/.")) for o in operands):
         return False  # a trailing slash follows a symlink out of /tmp
-    return bool(operands) and all(write_target_ok(o, assigns, False) for o in operands)  # no /dev/stdin copy
+    return bool(operands) and all(write_target_ok(o, assigns, False, rc) for o in operands)  # no /dev/stdin copy
 
 
 def monitor_changes(command: str, depth: int = 0, outer: dict = None) -> bool:
     """True if the Monitor command clearly runs something that changes things."""
-    cmds, targets, poisoned = scan_lenient(command, depth)
+    cmds, targets, poisoned = scan_lenient(command, depth, top=True)
     assigns = scan_assigns(cmds, poisoned)
     for name, values in (outer or {}).items():
+        if name in (_SETS, _TEXT, _NAMED, _SETTERS, _VALUE_CACHE):
+            continue  # a new shell, or text run elsewhere: not this text's statements
         if name not in assigns:
             assigns[name] = values
         elif assigns[name] is not None and values is not None:
             assigns[name] = assigns[name] | values
         else:
             assigns[name] = None
-    if not all(write_target_ok(t, assigns) for t in set(targets)):
+    if _UNREAD in poisoned or arith_from_literal(command):
+        return runs_code()  # text the scan cannot read, or arithmetic that may run one
+    if not all(write_target_ok(t, assigns, rc=True) for t in set(targets)):
         return True
-    return any(monitor_cmd_changes(words, assigns, depth) for words in cmds)
+    # Plain assignment statements seen so far, in scan order (see command_at).
+    sets = assigns[_SETS] = {}
+    assigns[_TEXT] = command
+    assigns.pop(_NAMED, None)
+    assigns.pop(_VALUE_CACHE, None)
+    assigns[_SETTERS] = names_set_by_builtins(cmds, 0, assigns)
+    if "IFS" in assigns[_SETTERS][1] or "IFS" in command and _IFS_SET.search(command):
+        assigns[_SETTERS] = (True, assigns[_SETTERS][1])  # IFS set any way: no value is read
+    danger = sets_danger_names(cmds, assigns)
+    if danger:
+        return sets_env() if danger == "env" else runs_code()
+    for words in cmds:
+        if words[0][0] == _SET:
+            name, _, value = words[1][0].partition("=")
+            sets[name] = None if name in sets else value  # a second one: not known
+        elif words[0][0] == _FN_RESET:
+            sets.clear()  # heredoc bodies expand where they appear, not here
+        elif words[0][0] == _FN:
+            continue  # a definition; its body is scanned as commands
+        elif words[0][0] == _ARR:
+            if array_line_main_refused(words[1:]) \
+                    and monitor_cmd_changes(words[1:], assigns, depth, rest=True):
+                return True  # array elements, read as main read them
+        elif monitor_cmd_changes(words, assigns, depth):
+            return True
+    return False
+
+
+def array_line_main_refused(words: list) -> bool:
+    """A line of array elements main may have refused, reading it as a
+    command: its first word holds an expansion or is a program main checked
+    (a change, a checked tool, a wrapper). Program names as data
+    (arr=(python3 node)) are not checked."""
+    k = 0  # leading keywords (a=(if rm -rf y), a=(! rm), a=(function f rm)): main read past them
+    while k < len(words) and words[k][1] and (words[k][0] in _AT_CMD_WORDS
+                                              or words[k][0] == "function"):
+        k += 2 if words[k][0] == "function" else 1
+    w = words[k][0] if k < len(words) else ""
+    if "$" in w or "`" in w:
+        return True
+    name = _GNU_WRAPPERS.get(w.rsplit("/", 1)[-1].lstrip("=").lower(),
+                             w.rsplit("/", 1)[-1].lstrip("=").lower())
+    return name in MONITOR_CHANGING or name in MONITOR_SPECIAL or name in TMP_OPERAND_CMDS \
+        or name in MONITOR_READ_SUBS or name in MONITOR_WRAPPERS or name in STRICT_WRAPPERS \
+        or name in SUB_WRAPPERS or name in ("su", "sops", "watch") or _ASSIGN_WORD.match(w) is not None
+
+
+def setter_names(words: list, k: int, nums=()):
+    """For the setter command word at k: None when it sets no variable, True
+    when it may set any, else the set of names it sets. nums: names set once
+    before, unconditionally, to a literal number."""
+    head, args = words[k][0], words[k + 1:]
+    texts = [w.lit if isinstance(w, _Exp) else (None if isinstance(w, _Ansi) else str(w))
+             for w, _ in args]
+    if head in ("printf", "print", "wait"):
+        flag = "p" if head == "wait" else "v"
+        for j, t in enumerate(texts):
+            if t is None or "\0" in t:
+                if t and t.startswith("-") and flag in t.split("\0", 1)[0][1:]:
+                    return _COMPUTED  # -v"$n": an explicit -v with a computed name
+                if head != "wait" and (t is None or t.startswith("\0")) and j + 1 < len(texts):
+                    return True  # o=-v; printf $o "$n": may be an option and a name
+                return None  # a format, message or process id: not an option read here
+            if t == "--" or not t.startswith("-") or t == "-":
+                return None
+            if flag in t[1:]:
+                if not t.endswith(flag) or j + 1 >= len(texts):
+                    return _COMPUTED
+                n = texts[j + 1]
+                return {n} if n and _IDENT.fullmatch(n) else _COMPUTED  # -v "$n"
+        return None
+    if head == "set":
+        skip = False
+        for t in texts:
+            if t is None or "\0" in t:
+                return True
+            if skip:
+                skip = False
+                continue
+            if t in ("-", "--") or not t.startswith(("-", "+")) or "A" in t:
+                return True  # positional parameters or a zsh array set
+            skip = t.endswith("o")  # -o NAME, -euo NAME: an option name follows
+        return None
+    if head not in NAME_ARG_SETTERS:
+        return True
+    names, opts, operands, options = set(), _SETTER_VALUE_OPTS.get(head, set()), 0, True
+    j = 0
+    while j < len(texts):
+        t = texts[j]
+        j += 1
+        if t is None:
+            return _COMPUTED
+        if options and t == "--":
+            options = False
+            continue
+        if options and t.startswith(("-", "+")) and len(t) > 1 and "\0" not in t:
+            letters = t[1:]
+            if t[0] == "-" and "n" in letters and head in ("declare", "typeset", "local"):
+                return _ANY_NAME  # a nameref: assigning it sets whatever it names
+            for x, ch in enumerate(letters):
+                if ch in opts:  # its value: the rest of the word, or the next word
+                    if x == len(letters) - 1 and head == "read" and ch in "tnNp" and j < len(texts):
+                        w, v = args[j][0], texts[j]  # zsh: -t takes a value only if it starts
+                        m = isinstance(w, _Exp) and w.lit == "\0" and _LONE_VAR.fullmatch(w)  # with a digit
+                        if v is None or "\0" in v:
+                            if not (m and (m.group(1) or m.group(2)) in nums):
+                                return _COMPUTED  # zsh: read -t "$t" may name PATH
+                        elif not v[:1].isdigit():
+                            break  # zsh: read -t PATH: a name
+                        j += 1
+                    elif x == len(letters) - 1:
+                        if j < len(texts) and (texts[j] is None or "\0" in texts[j]):
+                            if getattr(args[j][0], "splits", texts[j] is not None) or any(
+                                    "@" in x for x in getattr(args[j][0], "parts", ())):
+                                return _COMPUTED  # read -n $b, "${b[@]}": may split into names
+                            names.add(_ANY_VALUE)  # read -n "$b": no $K is read by value
+                        j += 1
+                    break
+            continue
+        options = head in ("declare", "typeset", "local", "readonly", "export",
+                           "integer", "float", "unset")  # options may follow names there
+        operands += 1
+        if head == "getopts" and operands == 1:
+            continue  # the option string, not a name
+        n = t.split("=", 1)[0] if head in ("declare", "typeset", "local", "readonly", "export",
+                                            "integer", "float") else t
+        if head == "unset" and "\0" not in n and _ASSIGN_SUBSCRIPT.match(n + "="):
+            n = n.split("[", 1)[0]  # unset 'arr[0]': an element of arr
+        if not _IDENT.fullmatch(n):
+            return _COMPUTED  # a computed, pieced or subscripted name
+        names.add(n)
+        if head == "getopts":
+            break  # the arguments after the name are data
+    return names
+
+
+def names_set_by_builtins(cmds: list, depth: int = 0, assigns=None):
+    """(any, names): whether a setter command word may set any variable, and
+    the names setter command words set (see NAME_SETTERS)."""
+    names, nums = set(), set()
+    for k, words in enumerate(cmds):
+        number_set(words, assigns, nums)
+        if words[0][0] in (_SET, _FN, _FN_RESET):
+            continue
+        if words[0][0] == _ARR:
+            continue  # array elements are data
+        if len(words) == 2 and words[0] == ("export", True) and k + 1 < len(cmds) \
+                and cmds[k + 1][0][0] == _SET and cmds[k + 1][1][0] == words[1][0]:
+            continue
+        k0 = command_word_index(words)
+        if k0 >= len(words):
+            continue
+        head = words[k0][0]
+        if head == "." or (head == "trap" and trap_sets(words[k0 + 1:], depth)):
+            return True, names
+        if head in NAME_SETTERS:
+            got = setter_names(words, k0, nums)
+            if got is True or got is _COMPUTED or got is _ANY_NAME or got and _ANY_VALUE in got:
+                return True, names
+            if got:
+                names |= got
+    return False, names
+
+
+def command_word_index(words: list) -> int:
+    """The command word: after assignments, keywords and prefixes (time -p:
+    its option too)."""
+    k0, opts = 0, False
+    while k0 < len(words) and (_ASSIGN_WORD.match(str(words[k0][0]))
+                               or _ASSIGN_SUBSCRIPT.match(str(words[k0][0]))
+                               or words[k0][1] and words[k0][0] in MONITOR_KEYWORDS
+                               or words[k0][0] in _DOT_PREFIXES
+                               or opts and str(words[k0][0]).startswith("-")):
+        # time -p, command -p, builtin --: their options too
+        opts = words[k0][0] in ("time", "command", "builtin") \
+            or opts and str(words[k0][0]).startswith("-") and words[k0][0] != "--"
+        k0 += 1
+    return k0
+
+
+def danger_name(name: str) -> bool:
+    """A variable the Monitor rule refuses to see set (_DANGER_ENV)."""
+    return danger_env(name + "=\0")
+
+
+def number_set(words: list, assigns, nums: set) -> None:
+    """A _SET mark NAME=<number> for a NAME the text sets only there: nums."""
+    m = words[0][0] == _SET and assigns is not None and re.fullmatch(
+        r"([A-Za-z_][A-Za-z0-9_]*)=[0-9]+(?:\.[0-9]*)?", str(words[1][0]))
+    if m and m.group(1) not in _SHELL_SET and named_only_as_set_and_use(m.group(1), assigns):
+        nums.add(m.group(1))
+
+
+def sets_danger_names(cmds: list, assigns=None):
+    """A refused variable set another way than NAME=VALUE: NAME[i]=, for or
+    select NAME, a builtin naming it (read PATH, printf -v PATH, getopts,
+    mapfile, ...): "env"; a builtin naming a variable it cannot read
+    literally (read "$n", declare "$n=x"): "code"; else None."""
+    nums = set()
+    for words in cmds:
+        number_set(words, assigns, nums)
+        if words[0][0] in (_SET, _FN, _FN_RESET, _ARR):
+            continue
+        k0 = command_word_index(words)
+        head = words[k0][0] if k0 < len(words) else ""
+        decl = head in ("declare", "typeset", "local", "readonly", "export", "integer", "float")
+        for k, (w, _) in enumerate(words):
+            if k == k0 and not decl or k > k0 and not decl:
+                break  # past the assignments (a declare's arguments are names too)
+            m = _ASSIGN_SUBSCRIPT.match(str(w)) and _SUBSCRIPT_ASSIGN.match(str(w))
+            if m and danger_name(m.group(1)):
+                return "env"  # PATH[0]=..., declare path[1]=...
+        if head in ("for", "select") and k0 + 1 < len(words) \
+                and danger_name(str(words[k0 + 1][0])):
+            return "env"
+        if head in ("mapfile", "readarray") and any(
+                str(w).startswith("-") and "C" in str(w) for w, _ in words[k0 + 1:]):
+            return "code"  # -C: a callback run as code
+        if zsh_word_options(head, words[k0 + 1:]):
+            return "code"  # globbing or splitting every expansion's value
+        if head in NAME_SETTERS:
+            got = setter_names(words, k0, nums)
+            if got is _ANY_NAME or got is _COMPUTED and head == "unset":
+                return "env"
+            if got is _COMPUTED:
+                return "code"
+            if not decl and isinstance(got, set) and any(map(danger_name, got)):
+                return "env"  # (declare NAME=VALUE: declares_danger reads the value)
+    return None
+
+
+_ZSH_WORD_OPTIONS = ("globsubst", "shwordsplit")
+
+
+def zsh_word_options(head: str, args: list) -> bool:
+    """emulate, or setopt/unsetopt/set -o/+o naming glob_subst or
+    sh_word_split in any spelling (case, underscores, a no prefix) or by a
+    pattern."""
+    if head == "emulate":
+        return True
+    if head not in ("setopt", "unsetopt", "set"):
+        return False
+    named = head != "set"
+    for w, _ in args:
+        t = str(w.lit if isinstance(w, _Exp) else w)
+        if head == "set" and t.startswith(("-", "+")):
+            named = t.endswith("o")  # -o NAME, +o NAME, -euo NAME
+            continue
+        if named:
+            o = t.lower().replace("_", "").replace("-", "")
+            if o.startswith("no"):
+                o = o[2:]
+            if o in _ZSH_WORD_OPTIONS or any(ch in t for ch in "*?[\0"):
+                return True
+        named = head != "set"
+    return False
+
+
+def trap_sets(args: list, depth: int) -> bool:
+    """A trap action runs in this shell: True when it may set a variable."""
+    if not args or args[0][0] == "-":
+        return False
+    action = args[0][0]
+    if isinstance(action, (_Exp, _Ansi)) or depth >= MAX_RESCAN_DEPTH:
+        return True
+    found, names = names_set_by_builtins(scan_lenient(str(action), depth + 1)[0], depth + 1)
+    return found or bool(names)
+
+
+# A literal holding NAME[ with $( or a backtick, in text that also does
+# arithmetic: bash evaluates a variable's text as an expression there, and a
+# subscript in it runs the command (x='a[$(cmd)]'; (( x > 1 ))). The literal
+# is single-quoted text, or any \$( or \` (escaped, so literal) in the text.
+# Every pattern here is linear: substring tests and searches with no nested
+# repetition.
+_QUOTED_LIT = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^'\"\\]+", re.S)
+_NAME_BRACKET = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
+# Arithmetic contexts: (( )), $(( )), for (( )), let, declare/typeset/local/
+# integer -i, [[ ... -eq ... ]], $[ ], an array subscript (arr[x]=, ${arr[x]}),
+# a substring offset (${s:x}, ${@:x}).
+_ARITH_USE = re.compile(r"\(\(|\blet\b|\b(?:declare|typeset|local|integer)\s+-\w*i|\$\[|\]\+?="
+                        r"|\$\{[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[@*0-9])(?:\[|:(?![-=?+]))")
+_ARITH_DECLARE = re.compile(r"\b(?:declare|typeset|local|integer)\s+(?:-\w*\s+)*-\w*i")
+_TEST_ARITH = re.compile(r"-(?:eq|ne|lt|le|gt|ge)\b")
+
+
+def arith_use(command: str) -> bool:
+    if _ARITH_USE.search(command) or ("integer" in command and re.search(r"\binteger\b", command)):
+        return True
+    if ("declare" in command or "typeset" in command or "local" in command) \
+            and _ARITH_DECLARE.search(command):
+        return True
+    return "[[" in command and bool(_TEST_ARITH.search(command))
+
+
+def subscript_runs(text: str, marks: tuple) -> bool:
+    """Some NAME[ in text has one of marks ($( or a backtick, or their
+    escaped forms) before the next ]: a subscript that runs a command when
+    the text is evaluated as arithmetic. Linear: the next ] and a running
+    count of marks are computed once."""
+    n = len(text)
+    count, c = [0] * (n + 1), 0
+    for k in range(n):
+        count[k] = c
+        if any(text.startswith(m, k) for m in marks):
+            c += 1
+    count[n] = c
+    close, nxt = [n] * (n + 1), n
+    for k in range(n - 1, -1, -1):
+        if text[k] == "]":
+            nxt = k
+        close[k] = nxt
+    for m in _NAME_BRACKET.finditer(text):
+        if count[close[m.end()]] > count[m.end()]:
+            return True
+    return False
+
+
+def arith_from_literal(command: str) -> bool:
+    if "[" not in command or not ("$(" in command or "`" in command) \
+            or not _NAME_BRACKET.search(command) or not arith_use(command):
+        return False
+    if ("\\$(" in command or "\\`" in command) and subscript_runs(command, ("\\$(", "\\`")):
+        return True  # an escaped $( or ` is literal text a subscript may run
+    for m in _QUOTED_LIT.finditer(command):
+        lit = m.group(0)
+        if lit[0] == "'" and "[" in lit and ("$(" in lit or "`" in lit) \
+                and subscript_runs(lit, ("$(", "`")):
+            return True
+    return False
+
+
+# zsh expansion flags and forms: ${(e)x} evaluates the value, ${(P)x} names
+# a variable indirectly, ${~x} and $~x glob the value (a glob qualifier can
+# run code), ${=x} and $=x split it into words. Only flag groups of read-only
+# letters seen in real use pass ((kv): an associative array's keys and values;
+# no main-session Monitor command in 30 days used any).
+_ZSH_FLAGS = re.compile(r"\$\{((?:[\^=~#+!-]|\([^)]{0,64}\))*)(\(?)|\$([\^=~]+)[A-Za-z_{(0-9@*]")
+_ZSH_GROUP = re.compile(r"\(([^)]*)\)")
+_ZSH_READ_FLAGS = re.compile(r"[kv]+")
+
+
+_ZSH_HASH_ASSIGN = re.compile(r"(?<![A-Za-z0-9_$])(?:(?:options|commands|functions|aliases|galiases"
+                              r"|saliases)\[[^]]*\]\+?=|options\+?=\()")
+
+
+def zsh_flags_run(text: str) -> bool:
+    if ("]" in text or "options" in text) and _ZSH_HASH_ASSIGN.search(text):
+        return True  # zsh's options, commands, functions, aliases hashes
+    if "$" not in text:
+        return False
+    for m in _ZSH_FLAGS.finditer(text):
+        if m.group(2) or m.group(3):
+            return True  # an unclosed or long flag group, or $~x, $=x, $^x
+        pre = m.group(1)
+        if pre and (any(ch in "^=~" for ch in _ZSH_GROUP.sub("", pre)) or not all(
+                _ZSH_READ_FLAGS.fullmatch(g) for g in _ZSH_GROUP.findall(pre))):
+            return True  # ${~x}, ${=x}, ${^x}, ${(kv)~x}, ${(e)x}
+    return False
 
 
 def monitor_denied(command, tool="Monitor") -> bool:
@@ -3539,6 +5236,8 @@ def monitor_denied(command, tool="Monitor") -> bool:
         views = [command]
         if "\\\n" in command:
             views += [join_continuations(command), join_everywhere(command)]
+        if any(zsh_flags_run(v) for v in views):
+            return runs_code()
         return any(monitor_changes(v) for v in dict.fromkeys(views))
     except _TooDeep:
         return True  # deeper than any real command: deny, nothing to log
@@ -3873,9 +5572,14 @@ def decide(event: dict):
             and len(command) > MAX_COMMAND_CHARS:
         return DELEGATE_RULE  # too long to check inside the hook timeout
     if tool == "Monitor":
+        _MONITOR_RUNS_CODE[0] = False
+        if isinstance(command, str) and len(command) > MAX_MONITOR_CHARS:
+            return MONITOR_LONG_RULE  # too long to read: delegate
         if command is None or not monitor_denied(command, tool):
             return None  # no command (e.g. a WebSocket monitor), or no clear change
-        return DELEGATE_RULE
+        if _MONITOR_RUNS_CODE[0] == "env":
+            return MONITOR_ENV_RULE
+        return MONITOR_CODE_RULE if _MONITOR_RUNS_CODE[0] else DELEGATE_RULE
     if tool in MASTER_TOOLS:
         return None
     if tool in CHANGE_TOOLS:
