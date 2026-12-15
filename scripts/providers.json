@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "about": "DR NO worker providers. Data, not code: the guard (model_guard.py) and the runner (worker_run.py) read it. Changed only by a cluster-ops pull request and a plugin release. A provider entry may list `machines`: then it is allowed only on those machines (sha256 of 'dr-no-machine-v1:' + the machine's lower-case hardware or OS id, first 24 hex). Removing `machines` opens the provider to every member whose selection and organisation ceiling allow it. `versions` is [lowest tested, first untested] CLI version: the runner refuses any other. Every list must be non-empty. A new CLI provider needs runner code too, not only an entry here.",
+  "tiers": {"judgement": 4, "hard": 3, "routine": 2, "mechanical": 1},
+  "efforts": ["low", "medium", "high", "xhigh"],
+  "providers": {
+    "claude": {
+      "label": "Claude subagents",
+      "models": {
+        "fable": {"tier": "judgement", "efforts": ["low", "medium", "high", "xhigh"]},
+        "opus": {"tier": "hard", "efforts": ["low", "medium", "high", "xhigh"]},
+        "sonnet": {"tier": "routine", "efforts": ["low", "medium", "high", "xhigh"]},
+        "haiku": {"tier": "mechanical", "efforts": ["low", "medium", "high"]}
+      }
+    },
+    "codex": {
+      "label": "Codex workers",
+      "binary": "codex",
+      "versions": ["0.174.0", "0.178.0"],
+      "platforms": ["darwin", "linux", "win32"],
+      "machines": ["4385fee4d7b0a1f7b010a0f4"],
+      "shim": {"model": "haiku", "efforts": ["low", "medium"]},
+      "conductor": {"agent": "codex", "extra_efforts": ["none"]},
+      "sandboxes": ["read-only", "workspace-write"],
+      "network": false,
+      "max_seconds": 3600,
+      "argv": ["{bin}", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+               "--skip-git-repo-check", "--color", "never",
+               "-m", "{model}", "-c", "model_reasoning_effort={effort}",
+               "-c", "approval_policy=never", "-s", "{sandbox}",
+               "-c", "sandbox_workspace_write.network_access=false",
+               "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+               "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+               "-c", "web_search=disabled",
+               "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
+               "--disable", "computer_use", "--disable", "in_app_browser", "--disable", "plugins",
+               "--disable", "remote_plugin", "--disable", "multi_agent", "--disable", "hooks",
+               "--disable", "image_generation",
+               "-C", "{cwd}", "-o", "{out}", "--json", "-"],
+      "models": {
+        "gpt-6.3-astra": {"tier": "judgement", "efforts": ["low", "medium", "high", "xhigh"]},
+        "gpt-6.2-astra": {"tier": "hard", "efforts": ["low", "medium", "high", "xhigh"]},
+        "gpt-6.2-sol": {"tier": "routine", "efforts": ["low", "medium", "high"]},
+        "gpt-6-luna": {"tier": "mechanical", "efforts": ["low", "medium"]}
+      }
+    }
+  },
+  "advice": "Reviews and audits: Claude (fable). Mechanical lookups and long routine builds: either provider. Pushes, pull requests, merges and cluster work: Claude only (only Codex shim workers are network-off; Codex chats started through Conductor run with Conductor's own settings, full access and network on, outside these rules: an accepted limit, owner decision 13 Dec 2026)."
+}

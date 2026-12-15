@@ -21,7 +21,14 @@ Main session (no agent_id in hook input):
   - a skill's load-time shell commands arrive on PreSkillShellCommand and get
     the rules of the tool that would run them (Bash or PowerShell).
 Every non-fork subagent launch must name both `model` and `effort`.
-Inside subagents everything is allowed (subject to the launch rule above).
+Worker providers (providers.json): a Codex worker is launched through the
+worker shim (Agent subagent_type model-guard:worker, brief starting
+`WORKER codex <model> <effort> <sandbox>`) or a Conductor CreateSession /
+CreateWorkspace with agent codex, only when the member's `workers` option,
+the organisation's `allowed_workers` ceiling and the registry (platform,
+machine) all allow it; inside the shim only the runner runs. Unset: `claude`.
+Inside subagents everything else is allowed (subject to the launch rules above).
+On SessionStart the guard prints one line with the session's worker mode.
 
 Failure policy: failures allow the call. Unreadable or malformed input, and any
 unexpected exception, allow the call with exit status 0 and no output; the
@@ -422,6 +429,10 @@ def reason_class(reason: str, tool, command) -> str:
         return "budget"
     if reason.startswith(HINT_RULE.split("%")[0]):
         return "hint"
+    if reason == SHIM_RULE:
+        return "shim"
+    if " DR NO workers for this session: " in reason:
+        return "worker"
     if " is not available in the master session" in reason:
         return "not-available"
     return "other"
@@ -5544,11 +5555,630 @@ def guard_off() -> bool:
     return os.environ.get("CLAUDE_MODEL_GUARD", "").strip().lower() == "off"
 
 
+# --- Worker providers (12 Dec 2026, README "Worker providers"). Claude
+# subagents always; Codex workers (and later providers) only where three
+# things agree: the member's pick (plugin option `workers`, set in /config,
+# stored in the member's settings, which a master may not write), the
+# organisation's ceiling (option `allowed_workers`, set in managed
+# pluginConfigs) and the registry shipped in this plugin (providers.json:
+# models, tiers, efforts, sandboxes, platforms and, per provider, the
+# machines it may run on). Claude Code exports set options to hooks as
+# CLAUDE_PLUGIN_OPTION_<NAME> (an option nobody set is not exported, so the
+# defaults live here). Unset, empty or unreadable means `claude`: today's
+# behaviour, with no registry read. The registry is read only on launches
+# (Agent, Task, Conductor CreateSession/CreateWorkspace), inside the worker
+# shim, and at session start; a missing or malformed registry means `claude`
+# and one error-log line.
+SHIM_AGENT = "model-guard:worker"  # agents/worker.md in this plugin
+REGISTRY_PATH = None  # tests point it elsewhere; else providers.json beside this file
+REGISTRY_MAX = 64 << 10
+_PROVIDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_WORKER_HEADER = re.compile(r"WORKER ([a-z][a-z0-9-]{0,31}) ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) "
+                            r"([a-z]{1,16}) ([a-z][a-z-]{0,31})")
+_FORBIDDEN_SANDBOX = re.compile(r"danger|full|bypass|yolo", re.I)
+CONDUCTOR_LAUNCH = {"mcp__conductor__CreateSession": None, "mcp__conductor__CreateWorkspace": "firstSession"}
+# A Conductor model id that names a Claude model when `agent` is left out.
+_CLAUDE_MODEL = re.compile(r"(claude-)?(fable|opus|sonnet|haiku)([-\[][-.0-9a-z\[\]]*)?", re.I)
+_worker_cache = {}
+
+
+class RegistryError(Exception):
+    """providers.json is missing, too large or malformed (logged; mode claude)."""
+
+
+def _registry_ok(reg) -> bool:
+    """The registry's shape: every value the guard and the runner rely on."""
+    tiers, ladder, provs = reg.get("tiers"), reg.get("efforts"), reg.get("providers")
+    if reg.get("version") != 1 or not isinstance(tiers, dict) or not isinstance(ladder, list) \
+            or not isinstance(provs, dict) or not tiers or not ladder:
+        return False
+    if not all(isinstance(k, str) and isinstance(v, int) for k, v in tiers.items()) \
+            or not all(isinstance(e, str) for e in ladder):
+        return False
+    for name, p in provs.items():
+        if not isinstance(name, str) or not _PROVIDER_NAME.fullmatch(name) or not isinstance(p, dict):
+            return False
+        models = p.get("models")
+        if not isinstance(models, dict) or not models:
+            return False
+        for mid, m in models.items():
+            if not isinstance(mid, str) or not mid or not isinstance(m, dict) or m.get("tier") not in tiers \
+                    or not _strings(m.get("efforts")) or not set(m["efforts"]) <= set(ladder):
+                return False
+        if name == "claude":
+            continue
+        shim, cond, sb = p.get("shim"), p.get("conductor"), p.get("sandboxes")
+        if not isinstance(shim, dict) or not isinstance(shim.get("model"), str) or not shim["model"] \
+                or not _strings(shim.get("efforts")) or not _strings(sb) \
+                or any(_FORBIDDEN_SANDBOX.search(s) for s in sb) \
+                or p.get("network") is not False or not isinstance(p.get("binary"), str) or not p["binary"] \
+                or not _strings(p.get("argv")) or not _strings(p.get("platforms")) \
+                or not _strings(p.get("versions")) or len(p["versions"]) != 2:
+            return False
+        if cond is not None and (not isinstance(cond, dict) or not isinstance(cond.get("agent"), str)
+                                 or not cond["agent"]
+                                 or ("extra_efforts" in cond and not _strings(cond["extra_efforts"]))):
+            return False
+        if "machines" in p and not _strings(p["machines"]):
+            return False
+    return True
+
+
+def _strings(v) -> bool:
+    """A non-empty list of non-empty strings (an empty list is a registry error, never 'none allowed')."""
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+
+
+def load_registry():
+    """The registry dict, or None (missing, larger than REGISTRY_MAX, not
+    JSON, wrong shape: one error-log line). Read once per hook run."""
+    if "registry" in _worker_cache:
+        return _worker_cache["registry"]
+    reg = None
+    try:
+        path = REGISTRY_PATH or os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
+        with open(path, "rb") as f:
+            raw = f.read(REGISTRY_MAX + 1)
+        if len(raw) > REGISTRY_MAX:
+            raise RegistryError("too large")
+        reg = json.loads(raw.decode("utf-8"))
+        if not isinstance(reg, dict) or not _registry_ok(reg):
+            raise RegistryError("shape")
+    except Exception as exc:
+        log_error(RegistryError(type(exc).__name__), "providers.json")
+        reg = None
+    _worker_cache["registry"] = reg
+    return reg
+
+
+def machine_hash():
+    """sha256('dr-no-machine-v1:' + this machine's id)[:24], or '' when the
+    id cannot be read. macOS: IOPlatformUUID (ioreg, about 20 ms); Linux:
+    /etc/machine-id; Windows: MachineGuid. Called only when a provider with
+    a `machines` list is asked for."""
+    if "machine" in _worker_cache:
+        return _worker_cache["machine"]
+    mid = ""
+    try:
+        if sys.platform == "darwin":
+            import subprocess
+            out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, timeout=3).stdout.decode("ascii", "replace")
+            m = re.search(r'"IOPlatformUUID" = "([0-9A-Fa-f-]{16,64})"', out)
+            mid = m.group(1) if m else ""
+        elif os.name == "nt":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)) as k:
+                mid = str(winreg.QueryValueEx(k, "MachineGuid")[0])
+        else:
+            for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+                try:
+                    with open(p) as f:
+                        mid = f.read(128).strip()
+                    if mid:
+                        break
+                except OSError:
+                    pass
+    except Exception:
+        mid = ""
+    h = ""
+    if mid:
+        import hashlib
+        h = hashlib.sha256(("dr-no-machine-v1:" + mid.strip().lower()).encode("utf-8")).hexdigest()[:24]
+    _worker_cache["machine"] = h
+    return h
+
+
+def platform_name() -> str:
+    return "win32" if os.name == "nt" else ("darwin" if sys.platform == "darwin" else "linux")
+
+
+def provider_here(reg, name) -> str:
+    """'' when provider `name` may run on this machine, else the reason."""
+    p = reg["providers"].get(name)
+    if p is None:
+        return "not in the registry"
+    if name == "claude":
+        return ""
+    if platform_name() not in p.get("platforms", []):
+        return "not offered on " + platform_name()
+    if "machines" in p and machine_hash() not in p["machines"]:
+        return "not allowed on this machine yet"
+    return ""
+
+
+def _option_list(name: str):
+    """A plugin option as a tuple of provider names, or None when it is
+    unset, empty or not a plain comma list."""
+    v = os.environ.get("CLAUDE_PLUGIN_OPTION_" + name)
+    if not isinstance(v, str) or not v.strip() or len(v) > 200:
+        return None
+    parts = [x.strip() for x in v.lower().split(",")]
+    if not all(_PROVIDER_NAME.fullmatch(x) for x in parts):
+        return None
+    return tuple(dict.fromkeys(parts))
+
+
+def worker_mode():
+    """(providers, note): the providers this session may launch, in registry
+    order, and why a requested one is missing ('' when nothing was refused)."""
+    if "mode" in _worker_cache:
+        return _worker_cache["mode"]
+    want = _option_list("WORKERS") or ("claude",)
+    if want == ("claude",):
+        res = (("claude",), "")  # the default: no registry read
+    else:
+        ceiling = _option_list("ALLOWED_WORKERS") or ("claude",)
+        reg = load_registry()
+        if reg is None:
+            res = (("claude",), "the provider registry could not be read")
+        else:
+            out, why = [], []
+            for name in reg["providers"]:
+                if name not in want:
+                    continue
+                if name not in ceiling:
+                    why.append("%s is not allowed by your organisation" % name)
+                    continue
+                r = provider_here(reg, name)
+                if r:
+                    why.append("%s is %s" % (name, r))
+                    continue
+                out.append(name)
+            why += ["%s is not a provider" % w for w in want if w not in reg["providers"]]
+            res = (tuple(out) or ("claude",), "; ".join(why))
+    _worker_cache["mode"] = res
+    return res
+
+
+def mode_text(mode) -> str:
+    return ",".join(mode)
+
+
+def parse_worker_header(reg, line: str):
+    """(provider, model, effort, sandbox) from a `WORKER ...` first line, or
+    a string saying what is wrong with it. The registry decides every value."""
+    m = _WORKER_HEADER.fullmatch(line)
+    if not m:
+        return "the brief's first line must be exactly `WORKER <provider> <model> <effort> <sandbox>`"
+    prov, model, effort, sandbox = m.groups()
+    p = reg["providers"].get(prov)
+    if p is None or prov == "claude" or not isinstance(p.get("shim"), dict):
+        return "`%s` is not a worker provider" % prov
+    if model not in p["models"]:
+        return "%s model must be one of %s" % (prov, ", ".join(p["models"]))
+    if effort not in p["models"][model]["efforts"]:
+        return "%s effort must be one of %s" % (model, ", ".join(p["models"][model]["efforts"]))
+    if sandbox not in p["sandboxes"]:
+        return "sandbox must be one of %s" % ", ".join(p["sandboxes"])
+    return prov, model, effort, sandbox
+
+
+def tier_rank(reg, provider: str, model: str) -> int:
+    """The capability rank of a model (0 when unknown): tiers compare across providers."""
+    try:
+        return reg["tiers"][reg["providers"][provider]["models"][model]["tier"]]
+    except (KeyError, TypeError):
+        return 0
+
+
+def checker_ok(reg, checker, checked) -> bool:
+    """A checker (provider, model) is never on a weaker tier than what it checks."""
+    a, b = tier_rank(reg, *checker), tier_rank(reg, *checked)
+    return a > 0 and b > 0 and a >= b
+
+
+def tier_guide(reg) -> str:
+    """'judgement = fable / gpt-6.3-astra; hard = opus / ...' from the registry."""
+    out = []
+    for tier, _ in sorted(reg["tiers"].items(), key=lambda kv: -kv[1]):
+        names = [mid for p in reg["providers"].values() for mid, m in p["models"].items()
+                 if m["tier"] == tier]
+        if names:
+            out.append("%s = %s" % (tier, " / ".join(names)))
+    return "; ".join(out)
+
+
+def worker_guide(reg, mode) -> str:
+    """How to launch each provider in `mode`: shown at session start and in refusals."""
+    parts = []
+    if "claude" in mode:
+        parts.append("Claude: Agent tool with `model` and `effort`.")
+    else:
+        parts.append("Claude subagents: `haiku` only (lookups).")
+    for name in mode:
+        p = reg["providers"].get(name) if reg else None
+        if name == "claude" or not p:
+            continue
+        models = "; ".join("%s (%s: %s)" % (mid, m["tier"], "/".join(m["efforts"]))
+                           for mid, m in p["models"].items())
+        s = ("%s: Agent tool with subagent_type `%s`, model `%s`, effort `%s`, and a brief whose "
+             "first line is `WORKER %s <model> <effort> <sandbox>` (models: %s; sandbox: %s). These "
+             "shim workers have no network, so pushes, pull requests and cluster work stay with Claude."
+             % (p.get("label", name), SHIM_AGENT, p["shim"]["model"], p["shim"]["efforts"][0], name,
+                models, " or ".join(p["sandboxes"])))
+        if isinstance(p.get("conductor"), dict):
+            s += (" In Conductor also CreateSession with agent `%s`, `model` and `effort`: an accepted limit "
+                  "(owner decision, 13 Dec 2026), outside these rules, with Conductor's own settings (full "
+                  "access, network on); only shim workers are network-off." % p["conductor"]["agent"])
+        parts.append(s)
+    if reg and len(reg["providers"]) > 1:
+        parts.append("Tiers across providers: %s. A checker's tier is never below what it checks."
+                     % tier_guide(reg))
+        if isinstance(reg.get("advice"), str):
+            parts.append(reg["advice"][:400])
+    return " ".join(parts)
+
+
+def session_line() -> str:
+    """The SessionStart line: the worker mode and how to use it."""
+    mode, note = worker_mode()
+    head = "DR NO workers: %s." % mode_text(mode)
+    if note:
+        head += " (Not available: %s.)" % note
+    if mode == ("claude",):
+        return head + " Delegate with the Agent tool, setting `model` and `effort`."
+    return head + " " + worker_guide(load_registry(), mode)
+
+
+def worker_refusal(what: str, mode=None) -> str:
+    mode = mode or worker_mode()[0]
+    reg = load_registry() if mode != ("claude",) else None
+    guide = worker_guide(reg, mode) if reg else "Delegate with the Agent tool, setting `model` and `effort`."
+    return "[model-guard] %s DR NO workers for this session: %s. %s %s" % (
+        what, mode_text(mode), guide, POLICY_NOTE)
+
+
+def is_haiku(model) -> bool:
+    m = str(model or "").strip().lower()
+    return m == "haiku" or m.startswith("claude-haiku-")
+
+
+def worker_launch(tool_input: dict, event=None):
+    """An Agent/Task launch that already names `model` and `effort`: the
+    worker rules. None to allow. With mode `claude` (no pick, or a pick the
+    ceiling, registry or machine does not allow) only a shim launch is
+    refused; everything else is as before worker providers existed."""
+    st = tool_input.get("subagent_type")
+    prompt = tool_input.get("prompt")
+    first = prompt.split("\n", 1)[0].rstrip("\r") if isinstance(prompt, str) else ""
+    mode = worker_mode()[0]
+    if st != SHIM_AGENT:
+        if mode == ("claude",):
+            return None
+        if first.split(" ", 1)[0] == "WORKER":  # exact: a brief that opens "Worker 2: ..." is ordinary
+            return worker_refusal("A `WORKER` brief goes to subagent_type `%s`, not `%s`."
+                                  % (SHIM_AGENT, str(st)[:40]), mode)
+        if "claude" not in mode and not is_haiku(tool_input.get("model")):
+            return worker_refusal("Claude subagents other than `haiku` are off in this mode.", mode)
+        return None
+    if mode == ("claude",):
+        return worker_refusal("Non-Claude workers are off for this session.", mode)
+    reg = load_registry()
+    parsed = parse_worker_header(reg, first) if reg else "the provider registry could not be read"
+    if isinstance(parsed, str):
+        return worker_refusal("Worker launch refused: %s." % parsed, mode)
+    prov = parsed[0]
+    if prov not in mode:
+        return worker_refusal("Provider `%s` is not in this session's workers." % prov, mode)
+    shim = reg["providers"][prov]["shim"]
+    if str(tool_input.get("model")).strip().lower() != shim["model"] \
+            or str(tool_input.get("effort")).strip().lower() not in shim["efforts"]:
+        return worker_refusal("The worker shim runs on model `%s` with effort %s."
+                              % (shim["model"], " or ".join("`%s`" % e for e in shim["efforts"])), mode)
+    if not prompt.split("\n", 1)[1:] or not prompt.split("\n", 1)[1].strip():
+        return worker_refusal("Worker launch refused: the brief after the WORKER line is empty.", mode)
+    record_brief(event or {}, prompt)
+    return None
+
+
+BRIEF_DIR = "worker-briefs"  # under BUDGET_DIR: one file per session, one record per allowed shim launch
+BRIEF_MAX_AGE = 24 * 3600  # an unused launch record expires after a day
+CLAIM_MAX_AGE = 600  # the runner must claim a used record within 10 minutes
+_RUN_ID_NEW = "%Y%m%dT%H%M%SZ"
+
+
+def brief_hash(text: str) -> str:
+    """sha256 of a brief with line endings and trailing blanks normalised."""
+    import hashlib
+    norm = "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip("\n")
+    return hashlib.sha256(norm.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def _brief_dir() -> str:
+    return os.path.join(os.path.expanduser(BUDGET_DIR), BRIEF_DIR)
+
+
+def _brief_file(event) -> str:
+    sid = re.sub(r"[^A-Za-z0-9-]", "_", str(event.get("session_id") or "no-session"))[:80]
+    return os.path.join(_brief_dir(), sid + ".jsonl")
+
+
+class _Locked:
+    """An exclusive lock beside `path` (a directory made with mkdir, which is
+    atomic on every OS). Waits up to 3 s; a lock older than 30 s is stale.
+    Raises TimeoutError when it cannot get the lock."""
+
+    def __init__(self, path):
+        self.lock = path + ".lock"
+
+    def __enter__(self):
+        end = time.time() + 3
+        while True:
+            try:
+                os.mkdir(self.lock, 0o700)
+                return self
+            except FileExistsError:
+                try:
+                    st = os.lstat(self.lock)
+                    if time.time() - st.st_mtime > 30:  # stale: a folder (with anything in it), a file or a link
+                        if stat.S_ISDIR(st.st_mode):
+                            import shutil
+                            shutil.rmtree(self.lock)
+                        else:
+                            os.remove(self.lock)
+                        continue
+                except OSError:
+                    pass
+                if time.time() > end:
+                    raise TimeoutError("lock")
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        try:
+            os.rmdir(self.lock)
+        except OSError:
+            pass
+        return False
+
+
+def _read_records(path):
+    """The records in a launch file (bad lines and records with a non-numeric time dropped)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 20)
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("h"), str) and isinstance(r.get("t"), (int, float)) \
+                and not isinstance(r.get("t"), bool) and r.get("s") in ("open", "used", "run"):
+            out.append(r)
+    return out
+
+
+def _write_records(path, records) -> None:
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in records[-500:]:
+            f.write(json.dumps(r) + "\n")
+    os.replace(tmp, path)
+
+
+def record_brief(event, prompt: str) -> None:
+    """After an allowed shim launch: one record for this launch (the brief's
+    hash, state `open`). The shim may start that brief once. Best effort: an
+    unrecorded brief is refused in the shim, never the reverse."""
+    try:
+        path = _brief_file(event)
+        d = os.path.dirname(path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        now = time.time()
+        with _Locked(path):
+            recs = [r for r in _read_records(path) if now - r["t"] < BRIEF_MAX_AGE]
+            recs.append({"t": int(now), "h": brief_hash(prompt), "s": "open"})
+            _write_records(path, recs)
+        for name in os.listdir(d):
+            q = os.path.join(d, name)
+            try:
+                if name.endswith(".jsonl") and now - os.lstat(q).st_mtime > BRIEF_MAX_AGE:
+                    os.remove(q)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(exc, "worker-briefs")
+
+
+def consume_brief(event, brief: str):
+    """The shim's `start`: use up this session's oldest open launch record
+    for this brief and give it a run id. The run id, or None (no such
+    launch, already used, or any error: the start is refused)."""
+    try:
+        path = _brief_file(event)
+        h, now = brief_hash(brief), time.time()
+        with _Locked(path):
+            recs = _read_records(path)
+            for r in recs:
+                if r["s"] == "open" and r["h"] == h and now - r["t"] < BRIEF_MAX_AGE:
+                    r["s"], r["u"] = "used", int(now)
+                    r["run"] = time.strftime(_RUN_ID_NEW, time.gmtime(now)) + "-" + os.urandom(4).hex()
+                    _write_records(path, recs)
+                    return r["run"]
+        return None
+    except Exception:
+        return None
+
+
+def claim_brief(brief: str):
+    """The runner: the run id the hook gave a used launch record for this
+    brief in the last CLAIM_MAX_AGE seconds (newest first), marked `run`
+    so it is claimed once. None when there is none."""
+    try:
+        d, h, now = _brief_dir(), brief_hash(brief), time.time()
+        best = None
+        for name in os.listdir(d):
+            q = os.path.join(d, name)
+            if not name.endswith(".jsonl") or now - os.lstat(q).st_mtime > CLAIM_MAX_AGE:
+                continue
+            for r in _read_records(q):
+                if r["s"] == "used" and r["h"] == h and isinstance(r.get("u"), int) and now - r["u"] < CLAIM_MAX_AGE \
+                        and isinstance(r.get("run"), str) and (best is None or r["u"] > best[0]):
+                    best = (r["u"], q, r["run"])
+        if best is None:
+            return None
+        with _Locked(best[1]):
+            recs = _read_records(best[1])
+            for r in recs:
+                if r.get("run") == best[2] and r["s"] == "used":
+                    r["s"] = "run"
+                    _write_records(best[1], recs)
+                    return best[2]
+        return None
+    except Exception:
+        return None
+
+
+def run_bound(event, run: str) -> bool:
+    """`wait` and `cancel`: only for a run id this session's shim started."""
+    try:
+        return any(r.get("run") == run and r["s"] in ("used", "run") for r in _read_records(_brief_file(event)))
+    except Exception:
+        return False
+
+
+def conductor_launch(tool: str, tool_input: dict):
+    """Conductor CreateSession / CreateWorkspace.firstSession with a
+    non-Claude agent (or, with no agent, a non-Claude model): the provider
+    must be in this session's workers and `model` and `effort` valid for it.
+    Claude, or no agent and no model: unchanged. None to allow."""
+    key = CONDUCTOR_LAUNCH[tool]
+    spec = tool_input.get(key) if key else tool_input
+    if not isinstance(spec, dict):
+        return None  # Conductor refuses a malformed call itself
+    agent, model, effort = spec.get("agent"), spec.get("model"), spec.get("effort")
+    if agent == "claude" or (agent is None and (model is None or (isinstance(model, str)
+                                                                  and _CLAUDE_MODEL.fullmatch(model.strip())))):
+        return None
+    mode = worker_mode()[0]
+    if mode == ("claude",):
+        return None  # no pick in force: as before worker providers existed
+    reg = load_registry()
+    prov = None
+    for name, p in reg["providers"].items():
+        cond = p.get("conductor")
+        if not isinstance(cond, dict):
+            continue
+        if (agent is not None and agent == cond["agent"]) or (agent is None and model in p["models"]):
+            prov = name
+            break
+    if prov is None:
+        return worker_refusal("Conductor agent `%s` is not a DR NO worker provider."
+                              % str(agent if agent is not None else model)[:40], mode)
+    if prov not in mode:
+        return worker_refusal("Provider `%s` is not in this session's workers." % prov, mode)
+    p = reg["providers"][prov]
+    if not isinstance(model, str) or model not in p["models"]:
+        return worker_refusal("A %s session needs `model`, one of %s." % (prov, ", ".join(p["models"])), mode)
+    efforts = p["models"][model]["efforts"] + p["conductor"].get("extra_efforts", [])
+    if not isinstance(effort, str) or effort not in efforts:
+        return worker_refusal("A %s session on %s needs `effort`, one of %s."
+                              % (prov, model, ", ".join(efforts)), mode)
+    return None
+
+
+SHIM_RULE = (
+    "[model-guard] The worker shim only runs the runner: `python3 -I \"<plugin>/scripts/worker_run.py\" "
+    "start <<'DRNO_<hex>'` with the master's brief copied exactly, `... worker_run.py wait <run>` or "
+    "`... worker_run.py cancel <run>`. Do not do the task yourself; reply with the runner's output. " + POLICY_NOTE
+)
+_RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+
+
+def _plugin_path(path: str) -> str:
+    """A path as compared with CLAUDE_PLUGIN_ROOT: backslashes and case fold
+    only on Windows; '' unless absolute."""
+    if WINDOWS:
+        path = path.replace("\\", "/")
+        return path.rstrip("/").lower() if re.match(r"[A-Za-z]:/", path) else ""
+    return path.rstrip("/") if path.startswith("/") else ""
+
+
+def runner_command(command):
+    """The shim's command shapes, exactly: ('start', brief) with the brief in
+    a quoted here-document (no line of it may end the document early),
+    ('wait', run) or ('cancel', run); None for anything else."""
+    root = os.environ.get("CLAUDE_PLUGIN_ROOT") or ""
+    if not isinstance(command, str) or not root or "\x00" in command or re.search(r'["$`\n\r]', root):
+        return None
+    first, _, rest = command.partition("\n")
+    m = re.fullmatch(r'(python3|python) -I "([^"$`]+)/scripts/worker_run\.py" '
+                     r'(start <<\'(DRNO_[0-9a-f]{8,32})\'|(wait|cancel) (\S+))', first)
+    if not m:
+        return None
+    got, want = _plugin_path(m.group(2)), _plugin_path(root)
+    if not got or got != want:
+        return None
+    if m.group(5) is not None:
+        return (m.group(5), m.group(6)) if not rest and _RUN_ID.fullmatch(m.group(6)) else None
+    term = m.group(4)
+    lines = rest.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # one trailing newline after the terminator
+    if len(lines) < 2 or lines[-1] != term or term in lines[:-1] or not lines[0].startswith("WORKER "):
+        return None
+    return ("start", "\n".join(lines[:-1]))
+
+
+def runner_command_ok(command) -> bool:
+    return runner_command(command) is not None
+
+
+SHIM_BRIEF_RULE = (
+    "[model-guard] The worker shim may start only the brief the master launched it with, copied "
+    "exactly, WORKER line included (its provider, model, effort and sandbox are the master's), and "
+    "only once per launch. " + POLICY_NOTE
+)
+
+
+SHIM_RUN_RULE = (
+    "[model-guard] The worker shim may wait for or cancel only a run it started in this session. "
+    + POLICY_NOTE
+)
+
+
+def shim_call(tool: str, tool_input: dict, event=None):
+    """Inside the worker shim (agent_type model-guard:worker), with a pick
+    in force: only the runner, and `start` only for a brief the master
+    launched in this session."""
+    cmd = runner_command(tool_input.get("command")) if tool == "Bash" else None
+    if cmd is None:
+        return SHIM_RULE
+    if cmd[0] == "start":
+        return None if consume_brief(event or {}, cmd[1]) else SHIM_BRIEF_RULE
+    return None if run_bound(event or {}, cmd[1]) else SHIM_RUN_RULE
+
+
 def decide(event: dict):
     """The deny reason for this PreToolUse event, or None to allow it."""
     if guard_off():
         return None
     _config_cache.clear()  # config_concrete is read once per call
+    _worker_cache.clear()  # the registry, the machine id and the mode: once per call
     tool = event.get("tool_name")
     tool_input = event.get("tool_input")
     if tool_input is None:
@@ -5556,13 +6186,22 @@ def decide(event: dict):
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return None  # malformed input: allow
 
+    shim = event.get("agent_type") == SHIM_AGENT and bool(event.get("agent_id"))
     if tool in ("Agent", "Task"):
+        if shim and worker_mode()[0] != ("claude",):
+            return SHIM_RULE  # the shim launches nothing
         if tool_input.get("subagent_type") == "fork":
             return None
         if not str(tool_input.get("model") or "").strip() \
                 or not str(tool_input.get("effort") or "").strip():
             return LAUNCH_RULE
-        return None
+        return worker_launch(tool_input, event)
+    if shim and worker_mode()[0] != ("claude",):
+        return shim_call(tool, tool_input, event)
+    if tool in CONDUCTOR_LAUNCH:
+        reason = conductor_launch(tool, tool_input)
+        if reason:
+            return reason  # in a master and in a subagent alike, as the Agent launch rule
 
     if event.get("agent_id"):
         return None  # inside a subagent: the worker may act
@@ -5639,6 +6278,13 @@ def main(state: dict) -> None:
     if not isinstance(event, dict):
         return
     state["tool"] = event.get("tool_name")
+    if event.get("hook_event_name") == "SessionStart":
+        if not guard_off():  # the worker mode line; nothing is ever refused here
+            line = session_line()
+            sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": line}}).encode("ascii"))
+            sys.stdout.buffer.flush()
+        return
     skill = event.get("hook_event_name") == "PreSkillShellCommand"
     reason = decide_skill(event) if skill else decide(event)
     if reason:
