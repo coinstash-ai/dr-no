@@ -4,7 +4,7 @@ The worker shim (agents/worker.md) runs it, and DR NO lets the shim run
 nothing else:
 
   python3 -I ".../scripts/worker_run.py" start <<'DRNO_<hex>'    the brief on stdin
-  WORKER <provider> <model> <effort> <sandbox>
+  WORKER <provider> <model> <effort> <sandbox> [fast]
   ...brief...
   DRNO_<hex>
   python3 -I ".../scripts/worker_run.py" wait RUN
@@ -13,7 +13,7 @@ nothing else:
 It never trusts the shim: the WORKER line is checked again against the
 registry (providers.json), with the same code the guard uses, and the
 provider must be offered on this platform and this machine, in the CLI
-version range the registry names. Provider, model, effort and sandbox come
+version range the registry names. Provider, model, effort, sandbox and speed come
 from that WORKER line, which the guard binds to the brief the master
 launched the shim with. The command line comes from the registry's argv
 template, never from the brief; the brief reaches the worker on stdin only
@@ -127,9 +127,10 @@ def cwd_problem(cwd: str) -> str:
     return ""
 
 
-def build_argv(p: dict, binary: str, model: str, effort: str, sandbox: str, cwd: str, out: str):
+def build_argv(p: dict, binary: str, model: str, effort: str, sandbox: str, cwd: str, out: str, fast: bool):
     """The worker's argv from the registry template, or a string saying why not."""
-    values = {"bin": binary, "model": model, "effort": effort, "sandbox": sandbox, "cwd": cwd, "out": out}
+    values = {"bin": binary, "model": model, "effort": effort, "sandbox": sandbox, "cwd": cwd, "out": out,
+              "tier": "fast" if fast else "default"}
     argv = []
     for item in p["argv"]:
         if not isinstance(item, str):
@@ -799,7 +800,7 @@ def start() -> int:
     parsed = g["parse_worker_header"](reg, header.rstrip())
     if isinstance(parsed, str):
         return refuse(parsed)
-    prov, model, effort, sandbox = parsed
+    prov, model, effort, sandbox, fast = parsed
     why = g["provider_here"](reg, prov)
     if why:
         return refuse("%s is %s" % (prov, why))
@@ -835,7 +836,7 @@ def start() -> int:
         if why:
             shutil.rmtree(folder, ignore_errors=True)
             return refuse(why)
-    argv = build_argv(p, binary, model, effort, sandbox, cwd, os.path.join(folder, "last.md"))
+    argv = build_argv(p, binary, model, effort, sandbox, cwd, os.path.join(folder, "last.md"), fast)
     if isinstance(argv, str):
         drop_lock(run, cwd)
         shutil.rmtree(folder, ignore_errors=True)

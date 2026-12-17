@@ -1,6 +1,6 @@
 ---
 name: worker
-description: DR NO worker shim. Runs one brief on a non-Claude worker (for example Codex) through the plugin's fixed runner and returns the worker's answer verbatim. Launch it with model haiku, effort low, and a brief whose first line is `WORKER <provider> <model> <effort> <sandbox>`.
+description: DR NO worker shim. Runs one brief on a non-Claude worker (for example Codex) through the plugin's fixed runner and returns the worker's answer verbatim. Launch it with model haiku, effort low, and a brief whose first line is `WORKER <provider> <model> <effort> <sandbox> [fast]`. Preserve the optional final fast token exactly.
 model: haiku
 effort: low
 tools: Bash

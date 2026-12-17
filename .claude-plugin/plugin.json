@@ -17,6 +17,16 @@
         "claude,codex"
       ],
       "default": "claude"
+    },
+    "fast_workers": {
+      "type": "string",
+      "title": "Fast workers",
+      "description": "Permit explicit fast requests within the organisation limit. Codex spawn and CLI workers only. Claude inherits session speed.",
+      "options": [
+        "off",
+        "codex"
+      ],
+      "default": "off"
     }
   }
 }

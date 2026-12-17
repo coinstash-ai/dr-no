@@ -23,11 +23,12 @@ Main session (no agent_id in hook input):
 Every non-fork subagent launch must name both `model` and `effort`.
 Worker providers (providers.json): a Codex worker is launched through the
 worker shim (Agent subagent_type model-guard:worker, brief starting
-`WORKER codex <model> <effort> <sandbox>`) or a Conductor CreateSession /
+`WORKER codex <model> <effort> <sandbox> [fast]`) or a Conductor CreateSession /
 CreateWorkspace with agent codex, only when the member's `workers` option,
 the organisation's `allowed_workers` ceiling and the registry (platform,
 machine) all allow it; inside the shim only the runner runs. Unset: `claude`.
-Inside subagents everything else is allowed (subject to the launch rules above).
+Masters and workers cannot invoke the five user commands through Skill,
+including by bare name. Ordinary subagents otherwise keep their tool access.
 On SessionStart the guard prints one line with the session's worker mode.
 
 Failure policy: failures allow the call. Unreadable or malformed input, and any
@@ -40,10 +41,6 @@ refusal is sent. The shell classifier and
 the Monitor scanner are the places that fail closed: a command the classifier
 cannot parse is "not read-only", and a scanner crash denies the Monitor call,
 so the master delegates it.
-
-Opt-out: CLAUDE_MODEL_GUARD=off in the hook's own environment allows
-everything. It is for headless, SDK and CI sessions that have no Agent tool;
-only the person who starts the process can set it.
 """
 import json
 import ntpath
@@ -55,11 +52,7 @@ import stat
 import sys
 import time
 
-POLICY_NOTE = (
-    "Policy lives in claude-code/model-guard in coinstash-ai/cluster-ops; a "
-    "session with no Agent tool can be run with CLAUDE_MODEL_GUARD=off by the "
-    "person starting it."
-)
+POLICY_NOTE = "Policy lives in claude-code/model-guard in coinstash-ai/cluster-ops."
 
 MODEL_GUIDE = (
     "fable = judgement, planning, audits, security, red team, high-stakes review; "
@@ -86,6 +79,12 @@ SKILL_RULE = (
     "(only plain reads run there). Invoke the skill from a subagent if it needs "
     "this command."
 )
+
+COMMAND_RULE = (
+    "[model-guard] These commands are user-only. Ask the user to type the slash "
+    "command directly. Do not invoke it with Skill or delegate it."
+)
+USER_COMMAND = re.compile(r"/?\s*(?:model-guard\s*:\s*)?(?:status|log|why|workers|update)", re.I)
 
 # Tag pushes and pull request approvals (decision 3, 10 Dec 2026).
 RELEASE_RULE = (
@@ -135,14 +134,10 @@ HINT_RULE = (
     "and continue from its report. " + POLICY_NOTE
 )
 # Tools a subagent cannot use on the master's behalf: they act on the master's
-# own session (its checkout, its final answer), so "delegate" is no answer.
+# own session (its checkout), so "delegate" is no answer.
 _WORKTREE = ("it would move the master's own session to another checkout",
              "Stay in this checkout; a subagent can still work in its own worktree.")
-NOT_AVAILABLE = {
-    "EnterWorktree": _WORKTREE, "ExitWorktree": _WORKTREE,
-    "StructuredOutput": ("it is a headless session's own final answer",
-                         "Give the answer as plain text."),
-}
+NOT_AVAILABLE = {"EnterWorktree": _WORKTREE, "ExitWorktree": _WORKTREE}
 NOT_AVAILABLE_RULE = (
     "[model-guard] %s is not available in the master session: %s, and a "
     "subagent cannot do that for the master. %s " + POLICY_NOTE
@@ -176,6 +171,8 @@ _LOG_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=", re.S)
 
 # Built-in tools the master may use directly. Monitor is handled separately:
 # its shell `command` goes through the same classifier as Bash.
+# StructuredOutput is a schema-bound session's own final answer: it changes
+# nothing, and a subagent cannot give it for the master.
 MASTER_TOOLS = {
     "Read", "Grep", "Glob", "LS", "ToolSearch", "Agent", "Task", "SendMessage",
     "ListAgents", "AskUserQuestion", "Skill", "Workflow", "TaskStop",
@@ -184,7 +181,7 @@ MASTER_TOOLS = {
     "WebSearch", "WebFetch",
     "TodoWrite", "EnterPlanMode", "ExitPlanMode", "ReportFindings",
     "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool",
-    "LSP", "PushNotification",
+    "LSP", "PushNotification", "StructuredOutput",
 }
 # MCP servers whose every tool is orchestration (always allowed for the master).
 # The ccd_* entries are the Claude desktop app's own servers whose tools only
@@ -206,7 +203,7 @@ MASTER_MCP_TOOLS = {"mcp__ccd_session_mgmt__send_message"}
 READ_VERBS = {
     "get", "list", "search", "read", "fetch", "query", "view", "show", "find",
     "whoami", "status", "describe", "check", "wait", "explain", "estimate",
-    "preview",
+    "preview", "aggregate", "count", "analyze", "retrieve", "explore",
 }
 WRITE_VERBS = {
     "create", "update", "delete", "remove", "save", "add", "set", "send", "run",
@@ -250,7 +247,13 @@ SAFE_SUB = {
     "gh": {"pr view", "pr list", "pr checks", "pr diff", "pr status",
            "run view", "run list", "run watch", "repo view", "repo list",
            "issue view", "issue list", "search", "api", "auth status"},
+    # The Orca app's CLI: these read. Its other subcommands change the app,
+    # start agents in worktrees or drive terminals, and stay refused.
+    "orca": {"status", "bot list", "bot connectors", "bot item list", "bot item show",
+             "bot work list", "automations list", "repo list", "worktree ps", "skills get"},
 }
+# orca reads that take one operand (an item ID, a guide's topic).
+ORCA_OPERAND = {"bot item show", "skills get"}
 # kubectl commands that read only with this second word, right after the first.
 KUBECTL_READ_PAIRS = {"rollout": {"status", "history"},
                       "config": {"get-contexts", "current-context"}, "auth": {"can-i"}}
@@ -328,6 +331,11 @@ SHELL_SPECIAL = {
 MAX_LOOP_COMBOS = 256
 # Total simple-command checks one Bash command may cost (loops multiply them).
 MAX_SEGMENT_CHECKS = 20000
+# Total size one Bash command's simple commands may reach with their loop
+# values put in: the words and characters of every combination. A larger
+# command is refused before any value is put in. A command without a loop
+# never reaches it: MAX_COMMAND_CHARS bounds its words and characters.
+MAX_EXPANDED = 400_000
 # Longer Bash or Monitor commands are denied before parsing, so the hook always
 # answers well inside its 10 s timeout.
 MAX_COMMAND_CHARS = 65536
@@ -409,6 +417,8 @@ def reason_class(reason: str, tool, command) -> str:
     """A short name for the rule that refused the call (never its text)."""
     if reason == LAUNCH_RULE:
         return "launch"
+    if reason == COMMAND_RULE:
+        return "user-only"
     if reason == SKILL_RULE:
         return "skill"
     if reason == RELEASE_RULE:
@@ -463,7 +473,18 @@ def first_word(command) -> str:
     return "?"  # only assignments in the first command
 
 
-def log_refusal(event: dict, reason: str) -> None:
+def log_refusal_bounded(event, reason, frontend):
+    """Include tagging and file I/O in one best-effort wait after flushing the denial."""
+    try:
+        import threading
+        logger = threading.Thread(target=log_refusal, args=(event, reason, frontend), daemon=True)
+        logger.start()
+        logger.join(timeout=0.25)
+    except Exception:
+        pass
+
+
+def log_refusal(event: dict, reason: str, frontend="claude") -> None:
     """Append one line: UTC time, session kind, hook event, tool name, rule
     class and, for shell tools, the first command word only. At
     REFUSAL_LOG_MAX the file moves to .1 first. Best effort: never raises."""
@@ -482,14 +503,17 @@ def log_refusal(event: dict, reason: str) -> None:
             return  # a symlink, FIFO, directory or device: no log line
         if st is not None and st.st_size >= REFUSAL_LOG_MAX:
             os.replace(path, path + ".1")
-        line = "%s kind=%s event=%s tool=%s class=%s" % (
-            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        line = "%s frontend=%s kind=%s event=%s tool=%s class=%s" % (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), frontend,
             "subagent" if event.get("agent_id") else "main",
             "skill" if event.get("hook_event_name") == "PreSkillShellCommand" else "tool",
             re.sub(r"[^A-Za-z0-9_.:-]", "?", str(tool))[:120] or "?",
             reason_class(reason, tool, command))
         if tool in ("Bash", "Monitor", "PowerShell"):
             line += " cmd=" + first_word(command)
+        tag = session_tag(event)
+        if tag:
+            line += " sid=" + tag
         # O_NOFOLLOW: never through a symlink; O_NONBLOCK: a FIFO put there
         # after the check fails at once instead of waiting for a reader. Windows
         # has neither flag (nor FIFOs at file paths); the lstat check above and
@@ -647,7 +671,21 @@ GIT_SPECIAL = {"branch": git_branch_safe, "remote": git_remote_safe,
                "stash": lambda a: bool(a) and a[0] in ("list", "show") and log_opts_safe(a[1:])}
 
 
+def orca_safe(args: list) -> bool:
+    """The words before the first option are a listed read, with exactly one
+    operand where it takes one; an option before the subcommand is refused."""
+    if any(ch in w for w in args for ch in "*?["):
+        return False  # a glob: the shell may expand it into --offer or more operands
+    k = next((i for i, w in enumerate(args) if w.startswith("-")), len(args))
+    if " ".join(args[:k]) not in SAFE_SUB["orca"] - ORCA_OPERAND \
+            and not (k and " ".join(args[:k - 1]) in ORCA_OPERAND):
+        return False
+    return not any(long_hit(w, {"--offer"}) for w in args[k:])  # shows a Connect card
+
+
 def sub_is_safe(cmd: str, args: list) -> bool:
+    if cmd == "orca":
+        return orca_safe(args)
     pos, i, need = [], 0, (2 if cmd == "gh" else 1)
     while i < len(args) and len(pos) < need:
         w = args[i]
@@ -875,11 +913,12 @@ def arith_args_safe(cmd: str, args: list) -> bool:
 
 def segment_is_safe(words: list) -> bool:
     """words: one simple command, already tokenised with quotes removed."""
-    had_assign = False
-    while words and ASSIGN.match(words[0]):
-        if not SAFE_ENV.match(words[0]):
+    i = 0
+    while i < len(words) and ASSIGN.match(words[i]):
+        if not SAFE_ENV.match(words[i]):
             return False  # GIT_*, PAGER, LD_*, RIPGREP_CONFIG_PATH, ... change behaviour
-        had_assign, words = True, words[1:]
+        i += 1
+    had_assign, words = i > 0, words[i:]
     if not words:
         return not had_assign  # bare assignment sets a shell variable
     if "$" in words[0]:
@@ -958,6 +997,8 @@ RUNNERS = {
 MAKE_TARGETS = {"test", "lint", "build", "check", "fmt", "typecheck"}
 for _r in ("pnpm",):  # bun and yarn run a program when no script has the name
     RUNNERS[_r] = RUNNERS["npm"]
+# `orca bot suggest`: one suggestion in the owner's own Orca app.
+ORCA_SUGGEST = "--json|--title --why --ask --link"
 FILE_CHANGE = {"mkdir": "-p -v --parents --verbose|", "touch": "-a -c -m|",
                "cp": "-r -R -p -a -f -i -n -v -L -P -H|", "mv": "-f -i -n -v|", "rm": "-i -v|"}
 # A path outside the working directory (absolute, ~, =cmd, .., $, a glob or a
@@ -1018,6 +1059,7 @@ def real(p) -> str:
 WINDOWS = os.name == "nt" or sys.platform.startswith(("win", "cygwin", "msys"))
 # Names refused at any depth: project settings load from the project folder
 # and its parents, and a project's .mcp.json from its folder.
+_EXTRA_CONFIG_DIRS = ()  # additional hook directories supplied by a host adapter
 _CONFIG_END = (
     "/.claude/settings.json/", "/.claude/settings.local.json/",  # user and project settings
     "/.mcp.json/",  # project MCP servers (the exact name: .mcp.json.example is fine)
@@ -1246,7 +1288,7 @@ def config_concrete(cwd=None):
                            os.path.join(prefix, "mingw64", "etc", "gitconfig")]
             break
     files += system
-    dirs = [mod.join(ccd, "plugins"), mod.join(ccd, "hooks"), _MANAGED_DIR]
+    dirs = [mod.join(ccd, "plugins"), mod.join(ccd, "hooks"), _MANAGED_DIR, *_EXTRA_CONFIG_DIRS]
     projects = []
     if cwd:
         projects.append(str(cwd))
@@ -1521,7 +1563,9 @@ def opt_scan(args: list, spec: str):
         if w[:1] != "-" or w == "-":
             pos.append(w)
             continue
-        opts = [w] if w[1] == "-" else ["-" + c + w[k + 2:] for k, c in enumerate(w[1:])]
+        # a cluster's letters one by one; only a value option's letter needs the rest of the word
+        opts = [w] if w[1] == "-" else (
+            "-" + c + (w[k + 2:] if "-" + c in vals else "") for k, c in enumerate(w[1:]))
         for o in opts:
             name, eq, v = o.partition("=") if o[:2] == "--" else (o[:2], o[2:], o[2:])
             if name in vals:
@@ -1662,9 +1706,12 @@ def git_change(args: list, cwd, repo_cwd=None, made=frozenset()) -> bool:
 def local_change(words: list, cwd=None, moved=False, made=frozenset()) -> bool:
     """One simple command that only makes a local change the master may make
     itself: listed git and gh changes, file commands on paths inside the
-    working directory or /tmp, and test and build runners. No $ expansion."""
-    while words and SAFE_ENV.match(words[0]):
-        words = words[1:]
+    working directory or /tmp, test and build runners, and `orca bot
+    suggest`. No $ expansion."""
+    i = 0
+    while i < len(words) and SAFE_ENV.match(words[i]):
+        i += 1
+    words = words[i:]
     if not words or any(w.refs or "\0" in w for w in words) \
             or ("/" in words[0] and words[0].rsplit("/", 1)[0] not in SYSTEM_DIRS):
         return False
@@ -1682,6 +1729,9 @@ def local_change(words: list, cwd=None, moved=False, made=frozenset()) -> bool:
         return True  # every path under /tmp: as for Monitor
     if globs:
         return False  # the shell may expand it into other words, options too
+    if cmd == "orca":
+        r = args[:2] == ["bot", "suggest"] and opt_scan(args[2:], ORCA_SUGGEST)
+        return bool(r) and not r[0] and r[1] is None
     if cmd == "git":
         return git_change(args, None if moved else cwd, cwd, made)
     if cmd == "gh":  # and the merge-guard hook must read the repository gh uses
@@ -2339,20 +2389,24 @@ def git_fetch(words: list) -> bool:
     return words[i:i + 1] == ["fetch"]
 
 
-def classify_shell(command: str, cwd=None) -> int:
+def classify_shell(command: str, cwd=None, *, reads_only=False, hints=None) -> int:
     """The class of `command`: 1 if every command in it reads, 2 if every
     command reads or makes a listed local change, 0 otherwise. Local changes
     take no $ expansion and no `cd` anywhere in the command (a relative path
     after a cd is no longer inside the working directory). Raises _Unsafe or bugs."""
     writes = []
     cmds, binds, enclosing = parse_compound(split_shell(join_continuations(command), writes))
-    made = [segment_writes(ws, cwd) for ws in cmds]
+    # A remote target cannot be resolved here, even for a tentative write.
+    if reads_only and writes:
+        return 0
+    made = [] if reads_only else [segment_writes(ws, cwd) for ws in cmds]
     redirected = [_written_form(w, cwd) for w in writes]
     looped = any(w in ("for", "while", "until") for w in join_continuations(command).split())
     for target in writes:  # `> FILE`: a local change when Monitor's target rule allows it
         if target.refs or not redirect_target_ok(target, cwd):
             return 0
     budget, level, flat = MAX_SEGMENT_CHECKS, 1, {w for ws in cmds for w in ws}
+    room, longest = MAX_EXPANDED, {n: max(map(len, vs), default=0) for n, vs in binds.items()}
     # the branch may change before a push (gh pr merge|close -d switch too): HEAD read now is unknown
     moved = bool({"switch", "checkout", "branch", "worktree"} & flat) or any(
         {"merge", "close"} & set(ws) and "gh" in {w.rsplit("/", 1)[-1] for w in ws} for ws in cmds)
@@ -2371,6 +2425,12 @@ def classify_shell(command: str, cwd=None) -> int:
             combos = [dict(c, **{name: v}) for c in combos for v in sorted(values)]
             if len(combos) > MAX_LOOP_COMBOS:
                 return 0
+        room -= len(combos) * (len(words) + sum(map(len, words)) + sum(
+            longest[r[2]] for w in words for r in w.refs if r[2] in binds))
+        if room < 0:
+            if hints is not None:
+                hints.append("Loop expansion exceeds 400,000 units. Please split the loop or delegate it.")
+            return 0  # too large to check: the master delegates
         for c in combos:
             budget -= 1
             if budget < 0:
@@ -2378,7 +2438,7 @@ def classify_shell(command: str, cwd=None) -> int:
             subst = [x for x in (substitute(w, c) for w in words) if x is not None]
             if not segment_is_safe(subst if names else words) \
                     or not loop_arith_safe(subst if names else words, binds, words):
-                if names or (late and not (fetch_after_cd and git_fetch(words))) \
+                if reads_only or names or (late and not (fetch_after_cd and git_fetch(words))) \
                         or not local_change(words, cwd, moved, made):
                     return 0
                 level = 2
@@ -2490,11 +2550,11 @@ def _shell_hint(command, cwd):
     return None
 
 
-def shell_class(command, tool="Bash", cwd=None) -> int:
+def shell_class(command, tool="Bash", cwd=None, **options) -> int:
     if not isinstance(command, str):
         return 0
     try:
-        return classify_shell(command, cwd)
+        return classify_shell(command, cwd, **options)
     except _Unsafe:
         return 0  # fail closed: the master delegates
     except Exception as exc:  # a classifier bug: log it, still fail closed
@@ -5524,22 +5584,25 @@ def mcp_is_read_only(tool: str) -> bool:
     return verbs[0] in READ_VERBS
 
 
-def budget_wait(event: dict) -> int:
-    """0 when the master may make this file-tool call (it is then counted),
+def budget_wait(event: dict, *, charge=True) -> int:
+    """0 when the master may make this file-tool call (counted unless previewing),
     else the minutes until the change budget frees up. State: one file per
     session under BUDGET_DIR, one unix time per line (never the tool input).
     No session_id, or state that cannot be read or written, allows the call."""
     try:
         d = os.path.expanduser(BUDGET_DIR)
-        os.makedirs(d, exist_ok=True)
+        if charge:
+            os.makedirs(d, exist_ok=True)
         path = os.path.join(d, re.sub(r"[^A-Za-z0-9_-]", "_", event.get("session_id"))[:128])
         now = int(time.time())
-        with open(path, "a+") as f:  # appends use O_APPEND: safe with parallel calls
+        with open(path, "a+" if charge else "r") as f:  # appends use O_APPEND: safe with parallel calls
             f.seek(0)
             stamps = [int(x) for x in f.read().split() if x.isascii() and x.isdigit()]
             recent = sorted(t for t in stamps if now - t < BUDGET_WINDOW)
             if len(recent) >= BUDGET_MAX:
                 return max(1, -(-(recent[-BUDGET_MAX] + BUDGET_WINDOW - now) // 60))
+            if not charge:
+                return 0  # no append or pruning on a preview
             f.write("%d\n" % now)
         if len(stamps) > len(recent) + BUDGET_MAX:  # prune old lines
             tmp = "%s.%d" % (path, os.getpid())
@@ -5549,10 +5612,6 @@ def budget_wait(event: dict) -> int:
     except Exception:
         pass  # fail open
     return 0
-
-
-def guard_off() -> bool:
-    return os.environ.get("CLAUDE_MODEL_GUARD", "").strip().lower() == "off"
 
 
 # --- Worker providers (12 Dec 2026, README "Worker providers"). Claude
@@ -5574,7 +5633,7 @@ REGISTRY_PATH = None  # tests point it elsewhere; else providers.json beside thi
 REGISTRY_MAX = 64 << 10
 _PROVIDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _WORKER_HEADER = re.compile(r"WORKER ([a-z][a-z0-9-]{0,31}) ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) "
-                            r"([a-z]{1,16}) ([a-z][a-z-]{0,31})")
+                            r"([a-z]{1,16}) ([a-z][a-z-]{0,31})( fast)?")
 _FORBIDDEN_SANDBOX = re.compile(r"danger|full|bypass|yolo", re.I)
 CONDUCTOR_LAUNCH = {"mcp__conductor__CreateSession": None, "mcp__conductor__CreateWorkspace": "firstSession"}
 # A Conductor model id that names a Claude model when `agent` is left out.
@@ -5752,17 +5811,28 @@ def worker_mode():
     return res
 
 
+def _fast_setting(name: str) -> str:
+    value = os.environ.get("CLAUDE_PLUGIN_OPTION_" + name, "").strip().lower() or "off"
+    return value if value in ("off", "codex") else "unknown"
+
+
+def fast_worker_allowed(provider: str) -> bool:
+    """Speed permission is independent of provider eligibility."""
+    return (provider == "codex" and _fast_setting("ALLOWED_FAST_WORKERS") == "codex"
+            and _fast_setting("FAST_WORKERS") == "codex")
+
+
 def mode_text(mode) -> str:
     return ",".join(mode)
 
 
 def parse_worker_header(reg, line: str):
-    """(provider, model, effort, sandbox) from a `WORKER ...` first line, or
+    """(provider, model, effort, sandbox, fast) from a `WORKER ...` first line, or
     a string saying what is wrong with it. The registry decides every value."""
     m = _WORKER_HEADER.fullmatch(line)
     if not m:
-        return "the brief's first line must be exactly `WORKER <provider> <model> <effort> <sandbox>`"
-    prov, model, effort, sandbox = m.groups()
+        return "the brief's first line must be exactly `WORKER <provider> <model> <effort> <sandbox> [fast]`"
+    prov, model, effort, sandbox, fast = m.groups()
     p = reg["providers"].get(prov)
     if p is None or prov == "claude" or not isinstance(p.get("shim"), dict):
         return "`%s` is not a worker provider" % prov
@@ -5772,7 +5842,7 @@ def parse_worker_header(reg, line: str):
         return "%s effort must be one of %s" % (model, ", ".join(p["models"][model]["efforts"]))
     if sandbox not in p["sandboxes"]:
         return "sandbox must be one of %s" % ", ".join(p["sandboxes"])
-    return prov, model, effort, sandbox
+    return prov, model, effort, sandbox, bool(fast)
 
 
 def tier_rank(reg, provider: str, model: str) -> int:
@@ -5818,6 +5888,8 @@ def worker_guide(reg, mode) -> str:
              "shim workers have no network, so pushes, pull requests and cluster work stay with Claude."
              % (p.get("label", name), SHIM_AGENT, p["shim"]["model"], p["shim"]["efforts"][0], name,
                 models, " or ".join(p["sandboxes"])))
+        if fast_worker_allowed(name):
+            s += " Append ` fast` to the WORKER line only when fast mode is requested."
         if isinstance(p.get("conductor"), dict):
             s += (" In Conductor also CreateSession with agent `%s`, `model` and `effort`: an accepted limit "
                   "(owner decision, 13 Dec 2026), outside these rules, with Conductor's own settings (full "
@@ -5882,6 +5954,9 @@ def worker_launch(tool_input: dict, event=None):
     prov = parsed[0]
     if prov not in mode:
         return worker_refusal("Provider `%s` is not in this session's workers." % prov, mode)
+    if parsed[4] and not fast_worker_allowed(prov):
+        return worker_refusal("Fast mode is off for %s workers. Remove the trailing `fast` "
+                              "from the WORKER line." % prov, mode)
     shim = reg["providers"][prov]["shim"]
     if str(tool_input.get("model")).strip().lower() != shim["model"] \
             or str(tool_input.get("effort")).strip().lower() not in shim["efforts"]:
@@ -6173,10 +6248,8 @@ def shim_call(tool: str, tool_input: dict, event=None):
     return None if run_bound(event or {}, cmd[1]) else SHIM_RUN_RULE
 
 
-def decide(event: dict):
+def decide(event: dict, *, edit_paths=None, charge_edit=True):
     """The deny reason for this PreToolUse event, or None to allow it."""
-    if guard_off():
-        return None
     _config_cache.clear()  # config_concrete is read once per call
     _worker_cache.clear()  # the registry, the machine id and the mode: once per call
     tool = event.get("tool_name")
@@ -6185,6 +6258,12 @@ def decide(event: dict):
         tool_input = {}
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return None  # malformed input: allow
+
+    # An inline mention can override disable-model-invocation in the client.
+    # Directly typed commands expand without a Skill call.
+    target = tool_input.get("skill")
+    if tool == "Skill" and isinstance(target, str) and USER_COMMAND.fullmatch(target.strip()):
+        return COMMAND_RULE
 
     shim = event.get("agent_type") == SHIM_AGENT and bool(event.get("agent_id"))
     if tool in ("Agent", "Task"):
@@ -6222,19 +6301,25 @@ def decide(event: dict):
     if tool in MASTER_TOOLS:
         return None
     if tool in CHANGE_TOOLS:
-        for p in (tool_input.get("file_path"), tool_input.get("notebook_path")):
+        # A patch can touch several paths. Check them all before charging the call once.
+        paths = edit_paths if edit_paths is not None else (tool_input.get("file_path"),
+                                                           tool_input.get("notebook_path"))
+        for p in paths:
             if p is not None and (real(p).startswith(real(BUDGET_DIR)) or git_dir_in(p)
                                   or git_dir_in(real(p))):
                 return DELEGATE_RULE  # the budget's own state, or git's (HEAD, refs, config)
         cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
-        for p in (tool_input.get("file_path"), tool_input.get("notebook_path")):
+        for p in paths:
             if p is not None and config_file(p, cwd):
                 return CONFIG_RULE  # git configuration, Claude Code settings, hooks, plugins, MCP
-        wait = budget_wait(event)
+        wait = budget_wait(event, charge=charge_edit)
         return BUDGET_RULE % (BUDGET_MAX, BUDGET_WINDOW // 60, wait) if wait else None
     if tool == "Bash":
-        if shell_class(command, tool, event.get("cwd")):
+        hints = []
+        if shell_class(command, tool, event.get("cwd"), hints=hints):
             return None
+        if hints:
+            return "[model-guard] " + hints[0]
         if release_shape(command, event.get("cwd")):
             return RELEASE_RULE
         hint = shell_hint(command, event.get("cwd"))
@@ -6269,6 +6354,173 @@ def decide_skill(event: dict):
     return SKILL_RULE if decide(event) else None
 
 
+# UserPromptExpansion supplies read-only context. No prompt text, command
+# argument or log text is ever executed or used to construct a file name.
+def session_tag(event):
+    import hashlib
+    sid = event.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return ""
+    return hashlib.sha256(("dr-no-log-v1:" + sid).encode()).hexdigest()[:24]
+
+
+def report_file(path, limit=REFUSAL_LOG_MAX):
+    """Bounded snapshot. Missing is empty, unsafe or unreadable is unknown."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            data = f.read(limit + 1)
+            return data.decode("utf-8") if len(data) <= limit else None
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError):
+        return None
+
+
+def edit_count(event):
+    sid = event.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return "unknown"
+    path = os.path.join(os.path.expanduser(BUDGET_DIR), re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:128])
+    data = report_file(path)
+    if data is None or not re.fullmatch(r"(?:[0-9]{1,16}\s+)*", data):
+        return "unknown"
+    now = int(time.time())
+    return str(sum(now - int(t) < BUDGET_WINDOW for t in data.split()))
+
+
+def worker_report(args):
+    providers = ("claude", "codex")
+
+    def canonical(value):
+        return "claude,codex" if value == "codex,claude" else value
+
+    lines = []
+    for prefix, default in (("", "claude"), ("FAST_", "off")):
+        option = prefix + "WORKERS"
+        choices = ("off", "codex") if prefix else (*providers, "claude,codex")
+
+        def setting(key):
+            if prefix:
+                return _fast_setting(key)
+            value = canonical(mode_text(_option_list(key) or (default,)))
+            return value if value in choices else "unknown"
+
+        ceiling, pick = setting("ALLOWED_" + option), setting(option)
+        if prefix:
+            active = [p for p in providers if fast_worker_allowed(p)]
+        else:
+            active = [p for p in worker_mode()[0] if p in providers]
+        shown = "ceiling " + ceiling
+        if not os.environ.get("CLAUDE_PLUGIN_OPTION_ALLOWED_" + option, "").strip():
+            shown = "ceiling: not set by the organisation (default %s)" % default
+        label = "permission to request speed" if prefix else "effective"
+        lines.append("%s %s, pick %s, %s %s." % (
+            option.lower(), shown, pick, label, canonical(mode_text(active)) or "off"))
+        if prefix:
+            lines.append("Provider eligibility is separate.")
+            if "unknown" in (ceiling, pick):
+                lines.append("Unknown fast setting treated as off. Only off or codex is valid.")
+        if args and args.startswith("fast ") == bool(prefix):
+            proposed = canonical(args[5:] if prefix else args)
+            if prefix and proposed not in choices:
+                lines.append("Unknown fast pick. Choose off or codex. Claude workers cannot request fast mode.")
+            elif proposed not in choices:
+                lines.append("Invalid pick. Choose " + " or ".join(choices) + ".")
+            elif proposed != "off" and not set(proposed.split(",")) <= set(ceiling.split(",")):
+                lines.append("Refused. That pick exceeds the organisation ceiling or it is unknown.")
+            else:
+                lines.append("Permitted by ceiling for %s. Machine restrictions still apply." % option.lower())
+    return " ".join(lines)
+
+
+def status_report(event):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    version = os.path.basename(root)
+    if (os.path.basename(os.path.dirname(root)) != "model-guard"
+            or not re.fullmatch(r"[a-f0-9]{7,64}|[0-9]+(?:\.[0-9]+){1,3}", version)):
+        import hashlib
+        with open(__file__, "rb") as f:
+            version = "unversioned, guard sha256 " + hashlib.sha256(f.read()).hexdigest()[:12]
+    return ("Loaded version %s. Role %s. Guard active. "
+            "%s Edits %s/%d in %d minutes. PreToolUse timeout 10s, onFailure continue." % (
+                version, "worker" if event.get("agent_id") else "master", worker_report(""),
+                edit_count(event), BUDGET_MAX, BUDGET_WINDOW // 60))
+
+
+def refusal_report(event, why):
+    help_text = {
+        "user-only": "Ask the user to type the slash command directly.",
+        "launch": "Incomplete launch. Specify both model and effort.",
+        "skill": "Skill setup was blocked. Use plain reads or delegate the task.",
+        "release": "Release or approval requires delegation.",
+        "config": "Protected settings. Ask the user to manage them.",
+        "powershell": "PowerShell outside the permitted list. Use Read or delegate.",
+        "monitor": "Monitor runs code or uses an unsafe environment. Delegate the check.",
+        "too-long": "Command exceeds the inspection limit. Shorten it or delegate.",
+        "delegate": "Outside the master small-job rules. Delegate the task.",
+        "budget": "Edit budget exhausted. Wait for edits to expire or delegate.",
+        "hint": "Shell form blocked. Use the suggested spelling in the original refusal or delegate.",
+        "shim": "Only the worker runner protocol is permitted. Send a valid worker brief.",
+        "worker": "Worker policy mismatch. Check /model-guard:workers before retrying.",
+        "not-available": "Unavailable in the master. Follow the original refusal.",
+        "other": "See the original refusal for details.",
+    }
+    tag = session_tag(event)
+    if why and not tag:
+        return "Session unavailable."
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    path = os.path.join(base, REFUSAL_LOG)
+    rows = []
+    for file in (path, path + ".1"):
+        data = report_file(file, REFUSAL_LOG_MAX * 2)
+        if data is None:
+            return "Refusal log unavailable."
+        for line in reversed(data.splitlines()):
+            match = re.fullmatch(
+                r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) "
+                r"(?:frontend=(claude|codex) )?kind=(main|subagent) event=(tool|skill) tool=[A-Za-z0-9_.:?-]{1,120} "
+                r"class=([a-z-]+)(?: cmd=[A-Za-z0-9_.+?-]+)?(?: sid=([a-f0-9]{24}))?", line)
+            if not match:
+                continue
+            stamp, frontend, kind, source, rule, sid = match.groups()
+            if rule not in help_text or (why and sid != tag):
+                continue
+            rows.append("%s %s %s %s %s. %s" % (
+                stamp, frontend or "claude", kind, source, rule, help_text[rule]))
+            if why:
+                if frontend == "codex":
+                    return rows[0] + " Use spawn_agent with model and reasoning_effort if enabled."
+                route = ("Agent with model and effort" if "claude" in worker_mode()[0]
+                         else "model-guard:worker with an explicit WORKER brief")
+                return rows[0] + " Delegation route when appropriate: " + route + "."
+            if len(rows) == 5:
+                return "\n".join(rows)
+    return "\n".join(rows) or ("No tagged refusal retained for this session." if why else "No retained refusals.")
+
+
+def command_report(event):
+    if event.get("expansion_type") != "slash_command" or event.get("command_source") != "plugin":
+        return ""
+    name = event.get("command_name")
+    args = event.get("command_args", "")
+    if not isinstance(args, str):
+        return ""
+    if name == "model-guard:workers":
+        return "DR NO workers. " + worker_report(args.strip())
+    if args.strip():
+        return ""
+    if name == "model-guard:status":
+        return "DR NO status. " + status_report(event)
+    if name in ("model-guard:log", "model-guard:why"):
+        return "DR NO %s. %s" % (name.split(":")[1], refusal_report(event, name.endswith(":why")))
+    return ""
+
+
 def main(state: dict) -> None:
     raw = sys.stdin.buffer.read()
     try:
@@ -6278,19 +6530,25 @@ def main(state: dict) -> None:
     if not isinstance(event, dict):
         return
     state["tool"] = event.get("tool_name")
-    if event.get("hook_event_name") == "SessionStart":
-        if not guard_off():  # the worker mode line; nothing is ever refused here
-            line = session_line()
+    if event.get("hook_event_name") == "UserPromptExpansion":
+        report = command_report(event)
+        if report:
             sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "SessionStart", "additionalContext": line}}).encode("ascii"))
+                "hookEventName": "UserPromptExpansion", "additionalContext": report}}).encode("ascii"))
             sys.stdout.buffer.flush()
+        return
+    if event.get("hook_event_name") == "SessionStart":
+        line = session_line()
+        sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "SessionStart", "additionalContext": line}}).encode("ascii"))
+        sys.stdout.buffer.flush()
         return
     skill = event.get("hook_event_name") == "PreSkillShellCommand"
     reason = decide_skill(event) if skill else decide(event)
     if reason:
         sys.stdout.buffer.write(deny(reason).encode("ascii"))
         sys.stdout.buffer.flush()
-        log_refusal(event, reason)  # after the refusal is out; never raises
+        log_refusal_bounded(event, reason, "claude")
 
 
 def run() -> None:

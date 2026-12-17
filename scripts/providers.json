@@ -31,7 +31,7 @@
                "-c", "sandbox_workspace_write.network_access=false",
                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-               "-c", "web_search=disabled",
+               "-c", "web_search=disabled", "-c", "service_tier={tier}",
                "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
                "--disable", "computer_use", "--disable", "in_app_browser", "--disable", "plugins",
                "--disable", "remote_plugin", "--disable", "multi_agent", "--disable", "hooks",
