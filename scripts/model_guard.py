@@ -193,7 +193,8 @@ MASTER_TOOLS = {
 # Matched on the whole server segment: ccd_turn_x or xccd_turn is not allowed.
 # tui-do (decision 9, 10 Dec 2026): the member's own task list and plans,
 # which the master keeps (start_task, update_plan, complete_task).
-MASTER_MCP_SERVERS = {"conductor", "ccd_turn", "ccd_view", "ccd_window", "ccd_sidebar", "tui-do"}
+CONDUCTOR_SERVERS = ("conductor_app", "conductor")
+MASTER_MCP_SERVERS = {*CONDUCTOR_SERVERS, "ccd_turn", "ccd_view", "ccd_window", "ccd_sidebar", "tui-do"}
 # Single MCP tools allowed for the master by their full name. ccd_session_mgmt
 # send_message is the app's message to another of the user's sessions (like
 # conductor's SendSessionMessage); the rest of that server can export files,
@@ -5635,7 +5636,11 @@ _PROVIDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _WORKER_HEADER = re.compile(r"WORKER ([a-z][a-z0-9-]{0,31}) ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) "
                             r"([a-z]{1,16}) ([a-z][a-z-]{0,31})( fast)?")
 _FORBIDDEN_SANDBOX = re.compile(r"danger|full|bypass|yolo", re.I)
-CONDUCTOR_LAUNCH = {"mcp__conductor__CreateSession": None, "mcp__conductor__CreateWorkspace": "firstSession"}
+CONDUCTOR_LAUNCH = {
+    "mcp__%s__%s" % (server, name): key
+    for server in CONDUCTOR_SERVERS
+    for name, key in (("CreateSession", None), ("CreateWorkspace", "firstSession"))
+}
 # A Conductor model id that names a Claude model when `agent` is left out.
 _CLAUDE_MODEL = re.compile(r"(claude-)?(fable|opus|sonnet|haiku)([-\[][-.0-9a-z\[\]]*)?", re.I)
 _worker_cache = {}
