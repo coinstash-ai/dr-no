@@ -5772,13 +5772,20 @@ def provider_here(reg, name) -> str:
     return ""
 
 
+def _worker_pick(value: str) -> str:
+    return "claude,codex" if value == "both" else value
+
+
 def _option_list(name: str):
     """A plugin option as a tuple of provider names, or None when it is
     unset, empty or not a plain comma list."""
     v = os.environ.get("CLAUDE_PLUGIN_OPTION_" + name)
     if not isinstance(v, str) or not v.strip() or len(v) > 200:
         return None
-    parts = [x.strip() for x in v.lower().split(",")]
+    value = v.strip().lower()
+    if name == "WORKERS":
+        value = _worker_pick(value)
+    parts = [x.strip() for x in value.split(",")]
     if not all(_PROVIDER_NAME.fullmatch(x) for x in parts):
         return None
     return tuple(dict.fromkeys(parts))
@@ -6431,11 +6438,11 @@ def worker_report(args):
             if "unknown" in (ceiling, pick):
                 lines.append("Unknown fast setting treated as off. Only off or codex is valid.")
         if args and args.startswith("fast ") == bool(prefix):
-            proposed = canonical(args[5:] if prefix else args)
+            proposed = canonical(args[5:] if prefix else _worker_pick(args))
             if prefix and proposed not in choices:
                 lines.append("Unknown fast pick. Choose off or codex. Claude workers cannot request fast mode.")
             elif proposed not in choices:
-                lines.append("Invalid pick. Choose " + " or ".join(choices) + ".")
+                lines.append("Invalid pick. Choose " + " or ".join((*choices, "both")) + ".")
             elif proposed != "off" and not set(proposed.split(",")) <= set(ceiling.split(",")):
                 lines.append("Refused. That pick exceeds the organisation ceiling or it is unknown.")
             else:

@@ -14,7 +14,8 @@
       "options": [
         "claude",
         "codex",
-        "claude,codex"
+        "claude,codex",
+        "both"
       ],
       "default": "claude"
     },

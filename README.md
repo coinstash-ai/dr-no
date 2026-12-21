@@ -22,7 +22,7 @@ Their bare names (`status`, `log`, `why`, `workers`, `update`) are reserved
 too. Use the qualified name for a different skill such as `other:log`.
 
 Use `/model-guard:workers` to see your options or add a pick such as
-`claude,codex` to check it. Use `/model-guard:workers fast codex` to check a
+`both` to check it. This personal pick means `claude,codex`: choose one eligible provider per task. Use `/model-guard:workers fast codex` to check a
 fast-mode pick. Permission to request speed is separate from provider
 eligibility. Only Codex workers can request fast mode. The ceiling and pick
 each accept only `off` (default) or `codex`. Both must be `codex`.
