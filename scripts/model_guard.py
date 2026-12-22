@@ -20,6 +20,8 @@ Main session (no agent_id in hook input):
     subagent with the right model and effort;
   - a skill's load-time shell commands arrive on PreSkillShellCommand and get
     the rules of the tool that would run them (Bash or PowerShell).
+A chat that a Conductor started as a worker gets a subagent's rules
+(conductor_worker); a Conductor's own chat and any unclear one stay masters.
 Every non-fork subagent launch must name both `model` and `effort`.
 Worker providers (providers.json): a Codex worker is launched through the
 worker shim (Agent subagent_type model-guard:worker, brief starting
@@ -6533,6 +6535,41 @@ def command_report(event):
     return ""
 
 
+# One row only for a Claude chat that a Conductor started and still owns. A
+# Conductor's own chat and a workspace in the MASTERS section never match.
+CONDUCTOR_WORKER_SQL = """
+    SELECT s.title FROM sessions s
+    JOIN local_conductors c ON c.session_id = s.created_by_session_id AND c.id = s.conductor_id
+    WHERE s.id = ? AND s.claude_session_id = ? AND s.agent_type = 'claude'
+      AND NOT EXISTS (SELECT 1 FROM local_conductors o WHERE o.session_id = s.id)
+      AND NOT EXISTS (SELECT 1 FROM navigation_section_memberships m
+                      JOIN navigation_sections n ON n.id = m.section_id
+                      WHERE m.workspace_id = s.workspace_id AND upper(trim(n.name)) = 'MASTERS')
+"""
+
+
+def conductor_worker(event: dict) -> bool:
+    """Whether the Conductor app's own records show that a Conductor started
+    this chat as a worker. Anything missing, late or unclear means master."""
+    host, thread = os.environ.get("CONDUCTOR_SESSION_ID"), event.get("session_id")
+    path = os.path.expanduser("~/Library/Application Support/com.conductor.app/conductor.db")
+    if not host or not isinstance(thread, str) or not os.path.isfile(path):
+        return False
+    try:
+        import sqlite3
+        from urllib.parse import quote
+        deadline = time.monotonic() + 1
+        db = sqlite3.connect("file:" + quote(path) + "?mode=ro", uri=True, timeout=0.5)
+        try:
+            db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            rows = db.execute(CONDUCTOR_WORKER_SQL, (host, thread)).fetchall()
+        finally:
+            db.close()
+        return len(rows) == 1 and not re.search(r"master|merge notifier|^untitled$", rows[0][0], re.I)
+    except Exception:
+        return False
+
+
 def main(state: dict) -> None:
     raw = sys.stdin.buffer.read()
     try:
@@ -6555,8 +6592,11 @@ def main(state: dict) -> None:
             "hookEventName": "SessionStart", "additionalContext": line}}).encode("ascii"))
         sys.stdout.buffer.flush()
         return
-    skill = event.get("hook_event_name") == "PreSkillShellCommand"
-    reason = decide_skill(event) if skill else decide(event)
+    check = decide_skill if event.get("hook_event_name") == "PreSkillShellCommand" else decide
+    reason = check(event)
+    if reason and not event.get("agent_id") and conductor_worker(event):
+        event["agent_id"] = "conductor-worker"  # the rules of a subagent, launch checks included
+        reason = check(event)
     if reason:
         sys.stdout.buffer.write(deny(reason).encode("ascii"))
         sys.stdout.buffer.flush()
