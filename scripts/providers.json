@@ -45,5 +45,8 @@
       }
     }
   },
+  "conductor_only": {
+    "cursor": {"models": {"grok-4.7": {"efforts": ["low", "medium", "high", "xhigh"]}}}
+  },
   "advice": "Reviews and audits: Claude (fable). Mechanical lookups and long routine builds: either provider. Pushes, pull requests, merges and cluster work: Claude only (only Codex shim workers are network-off; Codex chats started through Conductor run with Conductor's own settings, full access and network on, outside these rules: an accepted limit, owner decision 13 Dec 2026)."
 }

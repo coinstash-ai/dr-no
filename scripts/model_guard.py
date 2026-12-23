@@ -5687,7 +5687,11 @@ def _registry_ok(reg) -> bool:
             return False
         if "machines" in p and not _strings(p["machines"]):
             return False
-    return True
+    only = reg.get("conductor_only", {})  # agents with no shim: Conductor launches of these models only
+    return isinstance(only, dict) and all(
+        isinstance(p, dict) and isinstance(p.get("models"), dict) and p["models"]
+        and all(isinstance(m, dict) and _strings(m.get("efforts")) and set(m["efforts"]) <= set(ladder)
+                for m in p["models"].values()) for p in only.values())
 
 
 def _strings(v) -> bool:
@@ -5909,6 +5913,9 @@ def worker_guide(reg, mode) -> str:
                   "(owner decision, 13 Dec 2026), outside these rules, with Conductor's own settings (full "
                   "access, network on); only shim workers are network-off." % p["conductor"]["agent"])
         parts.append(s)
+    for agent, p in (reg or {}).get("conductor_only", {}).items():
+        parts.append("Conductor only: CreateSession with agent `%s`, `model` and `effort` (%s)." % (
+            agent, "; ".join("%s: %s" % (mid, "/".join(m["efforts"])) for mid, m in p["models"].items())))
     if reg and len(reg["providers"]) > 1:
         parts.append("Tiers across providers: %s. A checker's tier is never below what it checks."
                      % tier_guide(reg))
@@ -6153,7 +6160,8 @@ def run_bound(event, run: str) -> bool:
 def conductor_launch(tool: str, tool_input: dict):
     """Conductor CreateSession / CreateWorkspace.firstSession with a
     non-Claude agent (or, with no agent, a non-Claude model): the provider
-    must be in this session's workers and `model` and `effort` valid for it.
+    must be in this session's workers (or the agent in the registry's
+    `conductor_only`) and `model` and `effort` valid for it.
     Claude, or no agent and no model: unchanged. None to allow."""
     key = CONDUCTOR_LAUNCH[tool]
     spec = tool_input.get(key) if key else tool_input
@@ -6167,7 +6175,8 @@ def conductor_launch(tool: str, tool_input: dict):
     if mode == ("claude",):
         return None  # no pick in force: as before worker providers existed
     reg = load_registry()
-    prov = None
+    only = reg.get("conductor_only", {})
+    prov = agent if isinstance(agent, str) and agent in only else None
     for name, p in reg["providers"].items():
         cond = p.get("conductor")
         if not isinstance(cond, dict):
@@ -6178,12 +6187,12 @@ def conductor_launch(tool: str, tool_input: dict):
     if prov is None:
         return worker_refusal("Conductor agent `%s` is not a DR NO worker provider."
                               % str(agent if agent is not None else model)[:40], mode)
-    if prov not in mode:
+    if prov not in mode and prov not in only:
         return worker_refusal("Provider `%s` is not in this session's workers." % prov, mode)
-    p = reg["providers"][prov]
+    p = only.get(prov) or reg["providers"][prov]
     if not isinstance(model, str) or model not in p["models"]:
         return worker_refusal("A %s session needs `model`, one of %s." % (prov, ", ".join(p["models"])), mode)
-    efforts = p["models"][model]["efforts"] + p["conductor"].get("extra_efforts", [])
+    efforts = p["models"][model]["efforts"] + p.get("conductor", {}).get("extra_efforts", [])
     if not isinstance(effort, str) or effort not in efforts:
         return worker_refusal("A %s session on %s needs `effort`, one of %s."
                               % (prov, model, ", ".join(efforts)), mode)
