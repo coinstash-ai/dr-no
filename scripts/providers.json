@@ -16,7 +16,7 @@
     "codex": {
       "label": "Codex workers",
       "binary": "codex",
-      "versions": ["0.174.0", "0.178.0"],
+      "versions": ["0.174.0", "0.182.0"],
       "platforms": ["darwin", "linux", "win32"],
       "machines": ["4385fee4d7b0a1f7b010a0f4"],
       "shim": {"model": "haiku", "efforts": ["low", "medium"]},

@@ -148,6 +148,7 @@ NOT_AVAILABLE_RULE = (
 # rolling BUDGET_WINDOW seconds, counted per session in BUDGET_DIR.
 CHANGE_TOOLS = {"Edit", "Write", "NotebookEdit"}
 BUDGET_MAX, BUDGET_WINDOW = 15, 1200
+BUDGET_TTL = 7 * 86400  # prune stale per-session budget files untouched for >7 days
 BUDGET_DIR = "~/.local/state/model-guard"
 BUDGET_RULE = (
     "[model-guard] Change budget used: %d file edits in %d minutes, so this job "
@@ -1069,7 +1070,7 @@ _CONFIG_END = (
     "/com.anthropic.claudecode.plist/",  # macOS managed preferences domain (a unique name)
     "/.curlrc/", "/_curlrc/",  # curl reads it first (output, upload, proxy): curl_read trusts it
 )
-_CONFIG_IN = ("/.claude/plugins/", "/.claude/hooks/")  # inside one of these, at any depth
+_CONFIG_IN = ("/.claude/plugins/", "/.claude/hooks/", "/.claude/tools/")  # inside one of these, at any depth
 # Absolute locations only: system git config and the managed-settings folders
 # on macOS, Linux and Windows (any drive). The home-directory files (~/.gitconfig*,
 # ~/.config/git/config, ~/.claude.json, the managed-settings caches) and the
@@ -1291,7 +1292,9 @@ def config_concrete(cwd=None):
                            os.path.join(prefix, "mingw64", "etc", "gitconfig")]
             break
     files += system
-    dirs = [mod.join(ccd, "plugins"), mod.join(ccd, "hooks"), _MANAGED_DIR, *_EXTRA_CONFIG_DIRS]
+    extra_env = [p.strip() for p in os.environ.get("DRNO_PROTECTED_PATHS", "").split(os.pathsep) if p.strip()]
+    dirs = [mod.join(ccd, "plugins"), mod.join(ccd, "hooks"), mod.join(ccd, "tools"),
+            _MANAGED_DIR, *_EXTRA_CONFIG_DIRS, *extra_env]
     projects = []
     if cwd:
         projects.append(str(cwd))
@@ -5612,9 +5615,28 @@ def budget_wait(event: dict, *, charge=True) -> int:
             with open(tmp, "w") as f:
                 f.write("".join("%d\n" % t for t in recent + [now]))
             os.replace(tmp, path)
+        if charge:
+            _prune_stale_budgets(d, path, now)
     except Exception:
         pass  # fail open
     return 0
+
+
+def _prune_stale_budgets(directory: str, current: str, now: int) -> None:
+    """Remove per-session budget files untouched for > BUDGET_TTL seconds."""
+    try:
+        for name in os.listdir(directory):
+            p = os.path.join(directory, name)
+            if p == current or name.endswith(".tmp"):
+                continue
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode) and now - st.st_mtime > BUDGET_TTL:
+                    os.unlink(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 # --- Worker providers (12 Dec 2026, README "Worker providers"). Claude
@@ -6172,9 +6194,9 @@ def conductor_launch(tool: str, tool_input: dict):
                                                                   and _CLAUDE_MODEL.fullmatch(model.strip())))):
         return None
     mode = worker_mode()[0]
-    if mode == ("claude",):
-        return None  # no pick in force: as before worker providers existed
     reg = load_registry()
+    if reg is None:
+        return worker_refusal("The provider registry could not be read.", mode)
     only = reg.get("conductor_only", {})
     prov = agent if isinstance(agent, str) and agent in only else None
     for name, p in reg["providers"].items():
@@ -6506,7 +6528,7 @@ def refusal_report(event, why):
         for line in reversed(data.splitlines()):
             match = re.fullmatch(
                 r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) "
-                r"(?:frontend=(claude|codex) )?kind=(main|subagent) event=(tool|skill) tool=[A-Za-z0-9_.:?-]{1,120} "
+                r"(?:frontend=(claude|codex|opencode) )?kind=(main|subagent) event=(tool|skill) tool=[A-Za-z0-9_.:?-]{1,120} "
                 r"class=([a-z-]+)(?: cmd=[A-Za-z0-9_.+?-]+)?(?: sid=([a-f0-9]{24}))?", line)
             if not match:
                 continue
@@ -6518,6 +6540,8 @@ def refusal_report(event, why):
             if why:
                 if frontend == "codex":
                     return rows[0] + " Use spawn_agent with model and reasoning_effort if enabled."
+                if frontend == "opencode":
+                    return rows[0] + " Use a Task subagent or a Conductor worker."
                 route = ("Agent with model and effort" if "claude" in worker_mode()[0]
                          else "model-guard:worker with an explicit WORKER brief")
                 return rows[0] + " Delegation route when appropriate: " + route + "."
@@ -6574,7 +6598,8 @@ def conductor_worker(event: dict) -> bool:
             rows = db.execute(CONDUCTOR_WORKER_SQL, (host, thread)).fetchall()
         finally:
             db.close()
-        return len(rows) == 1 and not re.search(r"master|merge notifier|^untitled$", rows[0][0], re.I)
+        title = rows[0][0] if len(rows) == 1 and isinstance(rows[0][0], str) else ""
+        return bool(title.strip()) and not re.search(r"master|merge notifier|^untitled$", title, re.I)
     except Exception:
         return False
 
